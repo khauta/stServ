@@ -1,6 +1,7 @@
 //! Axum HTTP/1.1 REST + streaming MoQ origin router.
 
 use crate::channel_hub::{format_fsm, OriginState};
+use crate::cmaf::{self, CmafSample, CmafTrackInit, CmafTrackKind};
 use crate::playout::EpgEntry;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -54,6 +55,22 @@ fn default_filename() -> String {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct CmafQuery {
+    #[serde(default = "default_tracks")]
+    pub tracks: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CmafTrackQuery {
+    #[serde(default = "default_video_track")]
+    pub track: String,
+}
+
+fn default_video_track() -> String {
+    "video".to_string()
+}
+
+#[derive(Debug, Deserialize)]
 pub struct StreamQuery {
     #[serde(default = "default_tracks")]
     pub tracks: String,
@@ -97,6 +114,9 @@ pub fn build_router(state: OriginState) -> Router {
         .route("/v1/uploads", post(create_upload))
         .route("/v1/uploads/{id}", get(get_upload))
         .route("/v1/assets", get(list_assets))
+        .route("/v1/assets/{id}/cmaf/init.mp4", get(cmaf_init))
+        .route("/v1/assets/{id}/cmaf/seg/{gop_id}", get(cmaf_segment))
+        .route("/v1/assets/{id}/cmaf/playlist.m3u8", get(cmaf_playlist))
         .with_state(state)
 }
 
@@ -302,4 +322,163 @@ async fn get_upload(State(state): State<OriginState>, Path(id): Path<String>) ->
 
 async fn list_assets(State(state): State<OriginState>) -> Response {
     Json(state.uploads.list().await).into_response()
+}
+
+async fn resolve_ready_asset(
+    state: &OriginState,
+    asset_id: &str,
+) -> Result<(String, std::sync::Arc<crate::mp4::Mp4MediaIndex>), Response> {
+    let Some(rec) = state.uploads.get(asset_id).await else {
+        return Err(err_resp(StatusCode::NOT_FOUND, "asset not found"));
+    };
+    if rec.status != crate::upload::UploadStatus::Ready {
+        return Err(err_resp(StatusCode::CONFLICT, "asset is not ready"));
+    }
+    match state.minter.index_remote_asset(&rec.file_url).await {
+        Ok((_, idx, _)) => Ok((rec.file_url, idx)),
+        Err(e) => Err(err_resp(StatusCode::BAD_GATEWAY, e)),
+    }
+}
+
+async fn cmaf_init(
+    State(state): State<OriginState>,
+    Path(id): Path<String>,
+    Query(q): Query<CmafQuery>,
+) -> Response {
+    let (_url, index) = match resolve_ready_asset(&state, &id).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let mask = parse_tracks(&q.tracks);
+    let mut tracks = Vec::new();
+    if mask.contains(TrackMask::VIDEO) {
+        if let Some(ref v) = index.video {
+            tracks.push(CmafTrackInit {
+                track_id: v.track_id.max(1),
+                kind: CmafTrackKind::Video,
+                timescale: v.timescale,
+                width: v.width,
+                height: v.height,
+                stsd_body: v.stsd_body.clone(),
+            });
+        }
+    }
+    if mask.contains(TrackMask::AUDIO) {
+        if let Some(ref a) = index.audio {
+            tracks.push(CmafTrackInit {
+                track_id: a.track_id.max(1),
+                kind: CmafTrackKind::Audio,
+                timescale: a.timescale,
+                width: 0,
+                height: 0,
+                stsd_body: a.stsd_body.clone(),
+            });
+        }
+    }
+    match cmaf::build_init_segment(&tracks) {
+        Ok(bytes) => Response::builder()
+            .status(StatusCode::OK)
+            .header(axum::http::header::CONTENT_TYPE, "video/mp4")
+            .body(Body::from(bytes))
+            .unwrap(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn cmaf_segment(
+    State(state): State<OriginState>,
+    Path((id, gop_param)): Path<(String, String)>,
+    Query(q): Query<CmafTrackQuery>,
+) -> Response {
+    let gop_str = gop_param.strip_suffix(".m4s").unwrap_or(&gop_param);
+    let Ok(gop_id) = gop_str.parse::<u64>() else {
+        return err_resp(StatusCode::BAD_REQUEST, "invalid gop_id");
+    };
+    let (file_url, index) = match resolve_ready_asset(&state, &id).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let Some(gop) = index.gops.get(gop_id as usize) else {
+        return err_resp(StatusCode::NOT_FOUND, "gop_id out of range");
+    };
+    let Some(local_path) = file_url.strip_prefix("file://") else {
+        return err_resp(StatusCode::BAD_GATEWAY, "unsupported asset backing URL");
+    };
+    let file_bytes = match tokio::fs::read(local_path).await {
+        Ok(b) => b,
+        Err(e) => return err_resp(StatusCode::BAD_GATEWAY, e),
+    };
+
+    let (track, start_idx, end_idx, content_type) = match q.track.as_str() {
+        "audio" | "a" => {
+            let Some(ref a) = index.audio else {
+                return err_resp(StatusCode::NOT_FOUND, "asset has no audio track");
+            };
+            (a, gop.audio_start_sample, gop.audio_end_sample, "audio/mp4")
+        }
+        _ => {
+            let Some(ref v) = index.video else {
+                return err_resp(StatusCode::NOT_FOUND, "asset has no video track");
+            };
+            (v, gop.video_start_sample, gop.video_end_sample, "video/iso.segment")
+        }
+    };
+
+    let slice = &track.samples[start_idx..end_idx];
+    let Some(first) = slice.first() else {
+        return err_resp(StatusCode::NOT_FOUND, "GOP contains no samples for requested track");
+    };
+
+    let mut samples = Vec::with_capacity(slice.len());
+    for s in slice {
+        let Some(end) = s.file_offset.checked_add(u64::from(s.size)) else {
+            return err_resp(StatusCode::BAD_GATEWAY, "sample offset overflow");
+        };
+        let Some(data) = file_bytes.get(s.file_offset as usize..end as usize) else {
+            return err_resp(StatusCode::BAD_GATEWAY, "sample range escapes asset file");
+        };
+        samples.push(CmafSample {
+            data,
+            duration_ticks: s.duration_ticks,
+            composition_time_offset: s.cto_ticks,
+            is_sync: s.is_sync,
+        });
+    }
+
+    let seq = (gop_id.saturating_add(1)).min(u64::from(u32::MAX)) as u32;
+    match cmaf::build_media_segment(seq, track.track_id.max(1), first.dts_ticks, &samples) {
+        Ok(bytes) => Response::builder()
+            .status(StatusCode::OK)
+            .header(axum::http::header::CONTENT_TYPE, content_type)
+            .body(Body::from(bytes))
+            .unwrap(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn cmaf_playlist(
+    State(state): State<OriginState>,
+    Path(id): Path<String>,
+    Query(q): Query<CmafTrackQuery>,
+) -> Response {
+    let (_url, index) = match resolve_ready_asset(&state, &id).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let track_q = if q.track == "audio" || q.track == "a" { "audio" } else { "video" };
+    let init_uri = format!("init.mp4?tracks={track_q}");
+    let segs: Vec<(String, f64)> = index
+        .gops
+        .iter()
+        .map(|g| {
+            let dur = ((g.end_pts_us.saturating_sub(g.start_pts_us)).max(0) as f64) / 1_000_000.0;
+            (format!("seg/{}.m4s?track={track_q}", g.gop_id), dur)
+        })
+        .collect();
+    let m3u8 = cmaf::render_hls_media_playlist(&init_uri, &segs, 0, false);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
+        .body(Body::from(m3u8))
+        .unwrap()
 }

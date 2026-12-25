@@ -21,4 +21,14 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "cmaf_parser"
+path = "fuzz_targets/cmaf_parser.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }

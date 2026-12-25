@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub const MAX_MOOV_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_STSD_BYTES: usize = 256 * 1024;
 #[cfg(not(fuzzing))]
 pub const MAX_SAMPLES_PER_TRACK: usize = 2_000_000;
 /// Tiny files can legitimately declare millions of samples; a lower cap keeps the
@@ -46,6 +47,12 @@ pub struct SampleEntry {
     pub dts_us: i64,
     pub pts_us: i64,
     pub duration_us: u32,
+    #[serde(default)]
+    pub dts_ticks: u64,
+    #[serde(default)]
+    pub duration_ticks: u32,
+    #[serde(default)]
+    pub cto_ticks: i32,
     pub is_sync: bool,
 }
 
@@ -56,6 +63,13 @@ pub struct TrackIndex {
     pub codec: String,
     pub timescale: u32,
     pub duration_us: u64,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    /// Raw `stsd` box body (starting at version/flags) for lossless CMAF init generation.
+    #[serde(default)]
+    pub stsd_body: Vec<u8>,
     pub samples: Vec<SampleEntry>,
 }
 
@@ -233,14 +247,26 @@ fn parse_mvhd_duration_us(mvhd: &[u8]) -> Result<u64, Mp4Error> {
     Ok(((u128::from(duration) * 1_000_000u128) / u128::from(timescale)).min(u64::MAX as u128) as u64)
 }
 
-fn parse_tkhd_id(tkhd: &[u8]) -> Result<u32, Mp4Error> {
+fn parse_tkhd(tkhd: &[u8]) -> Result<(u32, u32, u32), Mp4Error> {
     if tkhd.len() < 4 {
         return Err(Mp4Error::Truncated("tkhd"));
     }
     if tkhd[0] == 1 {
-        read_u32(tkhd, 20)
+        let id = read_u32(tkhd, 20)?;
+        let (w, h) = if tkhd.len() >= 96 {
+            (read_u32(tkhd, 88)? >> 16, read_u32(tkhd, 92)? >> 16)
+        } else {
+            (0, 0)
+        };
+        Ok((id, w, h))
     } else {
-        read_u32(tkhd, 12)
+        let id = read_u32(tkhd, 12)?;
+        let (w, h) = if tkhd.len() >= 84 {
+            (read_u32(tkhd, 76)? >> 16, read_u32(tkhd, 80)? >> 16)
+        } else {
+            (0, 0)
+        };
+        Ok((id, w, h))
     }
 }
 
@@ -441,9 +467,9 @@ fn parse_trak(
     trak: &[u8],
     wanted: impl Fn(Mp4TrackKind) -> bool,
 ) -> Result<Option<TrackIndex>, Mp4Error> {
-    let track_id = match find_child(trak, b"tkhd")? {
-        Some(tkhd) => parse_tkhd_id(tkhd)?,
-        None => 0,
+    let (track_id, width, height) = match find_child(trak, b"tkhd")? {
+        Some(tkhd) => parse_tkhd(tkhd)?,
+        None => (0, 0, 0),
     };
     let Some(mdia) = find_child(trak, b"mdia")? else {
         return Ok(None);
@@ -474,9 +500,14 @@ fn parse_trak(
         return Err(Mp4Error::Truncated("stbl missing"));
     };
 
-    let codec = match find_child(stbl, b"stsd")? {
-        Some(stsd) => parse_stsd_codec(stsd)?,
-        None => "unknown".to_string(),
+    let (codec, stsd_body) = match find_child(stbl, b"stsd")? {
+        Some(stsd) => {
+            if stsd.len() > MAX_STSD_BYTES {
+                return Err(Mp4Error::Invalid("stsd exceeds safety cap"));
+            }
+            (parse_stsd_codec(stsd)?, stsd.to_vec())
+        }
+        None => ("unknown".to_string(), Vec::new()),
     };
     let stts = parse_stts(find_child(stbl, b"stts")?.ok_or(Mp4Error::Truncated("stts missing"))?)?;
     let ctts = match find_child(stbl, b"ctts")? {
@@ -505,6 +536,9 @@ fn parse_trak(
             codec,
             timescale,
             duration_us,
+            width,
+            height,
+            stsd_body,
             samples: Vec::new(),
         }));
     }
@@ -597,6 +631,9 @@ fn parse_trak(
             dts_us: dts,
             pts_us: pts,
             duration_us: dur_us,
+            dts_ticks: dts_ticks[i].clamp(0, u64::MAX as i128) as u64,
+            duration_ticks: dur_list[i],
+            cto_ticks: cto_ticks[i].clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
             is_sync: sync_flags[i],
         });
     }
@@ -607,6 +644,9 @@ fn parse_trak(
         codec,
         timescale,
         duration_us,
+        width,
+        height,
+        stsd_body,
         samples,
     }))
 }

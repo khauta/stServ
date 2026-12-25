@@ -551,3 +551,157 @@ async fn linear_epg_playout_live_ingest_upload_and_streaming() {
     let _ = LinearPlayoutScheduler::new();
     let _ = UploadStatus::Ready;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cmaf_packager_emits_ffmpeg_decodable_video_and_audio_segments() {
+    let tmp = TempDir::new("cmaf");
+    let src_mp4 = tmp.path().join("src_bframes.mp4");
+    generate_real_mp4(&src_mp4, true, 4, 440);
+    let expected_vframes = ffprobe_video_frame_count(&src_mp4);
+
+    let state = OriginState::new(tmp.path().join("storage"), 8 * 1024 * 1024, 16).unwrap();
+    let app = build_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let src_bytes = std::fs::read(&src_mp4).unwrap();
+    let (st_up, up_body) = http_call(
+        addr,
+        Method::POST,
+        "/v1/uploads?filename=cmaf_src.mp4&normalize=false",
+        Some("video/mp4"),
+        Bytes::from(src_bytes),
+    )
+    .await;
+    assert_eq!(st_up, StatusCode::ACCEPTED);
+    let asset_id = serde_json::from_slice::<serde_json::Value>(&up_body).unwrap()["asset_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut ready = false;
+    for _ in 0..50 {
+        let (_, b) = http_call(
+            addr,
+            Method::GET,
+            &format!("/v1/uploads/{asset_id}"),
+            None,
+            Bytes::new(),
+        )
+        .await;
+        if serde_json::from_slice::<serde_json::Value>(&b).unwrap()["status"] == "Ready" {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(ready);
+
+    // Check HLS v7 playlist for video.
+    let (st_pl, pl_bytes) = http_call(
+        addr,
+        Method::GET,
+        &format!("/v1/assets/{asset_id}/cmaf/playlist.m3u8?track=video"),
+        None,
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st_pl, StatusCode::OK);
+    let playlist = String::from_utf8(pl_bytes.to_vec()).unwrap();
+    assert!(playlist.contains("#EXT-X-VERSION:7"));
+    assert!(playlist.contains("#EXT-X-MAP:URI=\"init.mp4?tracks=video\""));
+    assert!(playlist.contains("seg/0.m4s?track=video"));
+    assert!(playlist.contains("seg/3.m4s?track=video"));
+
+    // Concatenate video CMAF init + 4 media segments and verify with real parser + ffmpeg!
+    let (st_vi, v_init) = http_call(
+        addr,
+        Method::GET,
+        &format!("/v1/assets/{asset_id}/cmaf/init.mp4?tracks=video"),
+        None,
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st_vi, StatusCode::OK);
+    let parsed_vi = ott_origin::cmaf::parse_init_segment(&v_init).unwrap();
+    assert_eq!(parsed_vi.tracks.len(), 1);
+    assert_eq!(parsed_vi.tracks[0].width, 320);
+    assert_eq!(parsed_vi.tracks[0].height, 240);
+
+    let mut v_fmp4 = v_init.to_vec();
+    for g in 0..4u64 {
+        let (st_s, seg) = http_call(
+            addr,
+            Method::GET,
+            &format!("/v1/assets/{asset_id}/cmaf/seg/{g}.m4s?track=video"),
+            None,
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(st_s, StatusCode::OK);
+        let parsed_seg = ott_origin::cmaf::parse_media_segment(&seg).unwrap();
+        assert_eq!(parsed_seg.sequence_number, (g + 1) as u32);
+        assert!(parsed_seg.samples[0].is_sync);
+        v_fmp4.extend_from_slice(&seg);
+    }
+    let v_fmp4_path = tmp.path().join("video_cmaf.mp4");
+    std::fs::write(&v_fmp4_path, &v_fmp4).unwrap();
+
+    // Decode EVERY frame with real ffmpeg (-v error fails on any bitstream/timing defect).
+    assert_eq!(ffprobe_video_frame_count(&v_fmp4_path), expected_vframes);
+    let v_dec = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(&v_fmp4_path)
+        .args(["-f", "null", "-"])
+        .output()
+        .unwrap();
+    assert!(
+        v_dec.status.success() && v_dec.stderr.is_empty(),
+        "ffmpeg video CMAF decode error: {}",
+        String::from_utf8_lossy(&v_dec.stderr)
+    );
+
+    // Verify audio CMAF init + 4 media segments decode cleanly with ffmpeg too!
+    let (st_ai, a_init) = http_call(
+        addr,
+        Method::GET,
+        &format!("/v1/assets/{asset_id}/cmaf/init.mp4?tracks=audio"),
+        None,
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st_ai, StatusCode::OK);
+    let parsed_ai = ott_origin::cmaf::parse_init_segment(&a_init).unwrap();
+    assert_eq!(parsed_ai.tracks.len(), 1);
+    let mut a_fmp4 = a_init.to_vec();
+    for g in 0..4u64 {
+        let (st_s, seg) = http_call(
+            addr,
+            Method::GET,
+            &format!("/v1/assets/{asset_id}/cmaf/seg/{g}.m4s?track=audio"),
+            None,
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(st_s, StatusCode::OK);
+        let parsed_seg = ott_origin::cmaf::parse_media_segment(&seg).unwrap();
+        assert!(!parsed_seg.samples.is_empty());
+        a_fmp4.extend_from_slice(&seg);
+    }
+    let a_fmp4_path = tmp.path().join("audio_cmaf.mp4");
+    std::fs::write(&a_fmp4_path, &a_fmp4).unwrap();
+    let a_dec = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(&a_fmp4_path)
+        .args(["-f", "null", "-"])
+        .output()
+        .unwrap();
+    assert!(
+        a_dec.status.success() && a_dec.stderr.is_empty(),
+        "ffmpeg audio CMAF decode error: {}",
+        String::from_utf8_lossy(&a_dec.stderr)
+    );
+}
