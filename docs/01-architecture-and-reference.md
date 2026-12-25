@@ -75,6 +75,17 @@ flowchart TB
 4. Producer eviction runs under `index_mutex_` and refuses to overwrite or spill any GOP whose `active_refs != 0` (returning `ErrorCode::ArenaPinned` instead of corrupting live memory).
 5. Lookups that transition `active_refs` `0 → 1` also hold `index_mutex_`, so lookup and eviction are strictly serialized while copying, reading, and releasing issued `ChunkRef`s are **100% lock-free**.
 
+#### Epoch-guarded reads (C++ only)
+
+`GopRingArena::view_chunk()` reads chunks without the mutex and without touching a shared refcount. A thread registers one `EpochDomain::Reader`, opens a short `EpochDomain::Guard`, and borrows `ChunkView`s that are valid until the guard ends. Eviction unlinks a GOP, advances the epoch, and reuses the memory only when no older guard remains and `active_refs` is still `0`.
+
+- Keep guards short. One stalled guard holds back eviction for the whole arena, and ingest then returns `ArenaPinned`; retrying resumes the same wait. A reader preempted inside a guard costs a scheduler timeslice.
+- To hold a chunk across I/O, call `retain()` to turn the view into a `ChunkRef`.
+- Reset every `Reader` before `destroy()`.
+- The C11 ABI, and therefore the Rust and Python bindings, still uses refcounted chunks: their lifetimes are unbounded, which epochs cannot support.
+
+`SlabAllocator` uses the same scheme: a released slab waits in limbo until its grace period ends, so `acquire()` may briefly return an invalid handle while guards are open.
+
 ### 2.3 Contiguous Bip-Buffer GOP Ring Arena & `mmap` Spillover
 `GopRingArena` (`core/cache/gop_ring_arena.hpp/.cpp`) enforces:
 - Every chunk payload is **100% contiguous** in memory (never split across the end of the ring buffer) via a `BipRing` allocator that wraps `head` to `0` while tracking `wrap_limit`.

@@ -55,6 +55,22 @@
         "SC_BUILD_SHARED": "OFF",
         "SC_BUILD_TESTS": "ON"
       }
+    },
+    {
+      "name": "fuzz",
+      "displayName": "libFuzzer + ASan + UBSan (Clang)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/fuzz",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_C_COMPILER": "clang",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "SC_BUILD_FUZZERS": "ON",
+        "SC_ENABLE_ASAN": "ON",
+        "SC_ENABLE_UBSAN": "ON",
+        "SC_BUILD_PYTHON": "OFF",
+        "SC_BUILD_TESTS": "ON"
+      }
     }
   ],
   "buildPresets": [
@@ -62,7 +78,8 @@
     { "name": "release", "configurePreset": "release" },
     { "name": "asan-ubsan", "configurePreset": "asan-ubsan" },
     { "name": "tsan", "configurePreset": "tsan" },
-    { "name": "embedded", "configurePreset": "embedded" }
+    { "name": "embedded", "configurePreset": "embedded" },
+    { "name": "fuzz", "configurePreset": "fuzz" }
   ],
   "testPresets": [
     { "name": "debug", "configurePreset": "debug", "output": { "outputOnFailure": true } },

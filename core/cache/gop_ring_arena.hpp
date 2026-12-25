@@ -2,12 +2,15 @@
 #define STREAMCORE_CORE_CACHE_GOP_RING_ARENA_HPP
 
 #include "core/memory/chunk_ref.hpp"
+#include "core/memory/epoch_domain.hpp"
+#include "core/memory/page_region.hpp"
 #include "core/mux/track_types.hpp"
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <span>
 
 namespace streamcore {
 
@@ -33,6 +36,7 @@ struct GopArenaConfig {
     const char* mmap_spillover_path = nullptr;
     uint32_t max_gops = 0;   // 0 = auto-size from budget
     uint32_t max_chunks = 0; // 0 = auto-size from budget
+    uint32_t max_epoch_readers = 256u; // 64 bytes each; scanned once per eviction
     bool enable_mmap_spillover = false;
 };
 
@@ -43,9 +47,39 @@ struct GopArenaStats {
     uint64_t spilled_bytes_capacity = 0;
     uint64_t spilled_gops = 0;
     uint64_t evicted_gops = 0;
-    uint64_t pinned_rejections = 0;
+    uint64_t pinned_rejections = 0; // Includes epoch_stalls
+    uint64_t epoch_stalls = 0;      // Evictions refused because a Guard outlived the wait
     uint64_t live_gops = 0;
     uint64_t live_chunks = 0;
+};
+
+/**
+ * Borrowed, refcount-free view of an arena chunk. Valid ONLY while the epoch
+ * Guard used to obtain it is alive; call GopRingArena::retain() to keep it longer.
+ */
+class ChunkView {
+public:
+    ChunkView() noexcept = default;
+
+    [[nodiscard]] explicit operator bool() const noexcept { return block_ != nullptr; }
+    [[nodiscard]] std::span<const std::byte> payload() const noexcept {
+        return block_ != nullptr ? std::as_bytes(std::span(block_->data, block_->size))
+                                 : std::span<const std::byte>{};
+    }
+    /* Precondition for the accessors below: the view is non-empty. */
+    [[nodiscard]] uint64_t gop_id() const noexcept { return block_->gop_id; }
+    [[nodiscard]] uint64_t chunk_index() const noexcept { return block_->chunk_index; }
+    [[nodiscard]] int64_t pts_us() const noexcept { return block_->pts_us; }
+    [[nodiscard]] int64_t dts_us() const noexcept { return block_->dts_us; }
+    [[nodiscard]] uint32_t duration_us() const noexcept { return block_->duration_us; }
+    [[nodiscard]] uint32_t track_mask() const noexcept { return block_->track_mask; }
+    [[nodiscard]] FrameType frame_type() const noexcept { return block_->frame_type; }
+    [[nodiscard]] uint32_t flags() const noexcept { return block_->flags; }
+
+private:
+    friend class GopRingArena;
+    explicit ChunkView(ChunkControlBlock* block) noexcept : block_(block) {}
+    ChunkControlBlock* block_ = nullptr;
 };
 
 /**
@@ -60,6 +94,10 @@ struct GopArenaStats {
  * - Once a ChunkRef is issued, copying/reading/releasing it is 100% lock-free.
  *   Eviction strictly skips/rejects overwriting any GOP with active_refs > 0,
  *   guaranteeing zero use-after-free across 25+ concurrent readers.
+ * - Registered epoch readers can instead look up and read chunks with no mutex
+ *   and no shared atomic writes (see view_chunk). Eviction unlinks a GOP and
+ *   waits, for a bounded time, until no Guard can still observe it. If one still
+ *   can, ingest returns ArenaPinned and the next attempt resumes the same wait.
  */
 class GopRingArena {
 public:
@@ -96,6 +134,30 @@ public:
                              size_t max_refs,
                              size_t* out_count) const noexcept;
 
+    /*
+     * Lock-free read path. Every Reader must be reset before destroy()/init().
+     *   Ok          view filled in
+     *   WouldBlock  not written yet (at or beyond the live edge of the GOP)
+     *   NotFound    evicted, or unlinked because eviction/spilling is under way
+     *   InvalidArg  the guard does not belong to this arena
+     */
+    ErrorCode register_reader(EpochDomain::Reader& out_reader) const noexcept {
+        return epoch_.register_reader(out_reader);
+    }
+    ErrorCode view_chunk(const EpochDomain::Guard& guard,
+                         uint64_t gop_id,
+                         uint64_t ordinal_in_gop,
+                         ChunkView* out_view) const noexcept;
+    /* Promote a view into an owning ChunkRef that may outlive the guard. */
+    [[nodiscard]] ChunkRef retain(const EpochDomain::Guard& guard, const ChunkView& view) const noexcept;
+    /* Ids currently resident: [oldest, next). A hint; may be stale on return. */
+    [[nodiscard]] uint64_t oldest_gop_hint() const noexcept {
+        return published_oldest_gop_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] uint64_t next_gop_hint() const noexcept {
+        return published_next_gop_.load(std::memory_order_acquire);
+    }
+
     [[nodiscard]] bool has_gops() const noexcept;
     [[nodiscard]] uint64_t oldest_gop_id() const noexcept;
     [[nodiscard]] uint64_t latest_gop_id() const noexcept;
@@ -103,7 +165,12 @@ public:
 
 private:
     struct GopSlot {
-        std::atomic<uint32_t> active_refs{0};
+        alignas(kCacheLineSize) std::atomic<uint32_t> active_refs{0};
+        // Read by lock-free readers. live_key is gop_id + 1 while reachable, else 0;
+        // first_chunk_index is immutable for as long as live_key is non-zero.
+        alignas(kCacheLineSize) std::atomic<uint64_t> live_key{0};
+        std::atomic<uint64_t> published_chunks{0};
+        uint64_t quiesce_target = 0; // Writer only: epoch awaited while unlinked, else 0.
         uint64_t gop_id = 0;
         int64_t start_pts_us = 0;
         int64_t end_pts_us = 0;
@@ -223,6 +290,11 @@ private:
 
     static GopEntry snapshot_gop(const GopSlot& slot) noexcept;
 
+    [[nodiscard]] bool quiesce_gop(GopSlot& gop) noexcept;
+    static void relink_gop(GopSlot& gop) noexcept {
+        gop.quiesce_target = 0;
+        gop.live_key.store(gop.gop_id + 1u, std::memory_order_seq_cst);
+    }
     ErrorCode ensure_metadata_capacity(bool need_new_gop) noexcept;
     ErrorCode reserve_ram(size_t aligned_len, size_t& out_offset, bool& out_will_wrap) noexcept;
     ErrorCode evict_or_spill_oldest_ram_gop() noexcept;
@@ -234,7 +306,9 @@ private:
     void destroy_mmap_spillover() noexcept;
 
     mutable std::mutex index_mutex_;
+    mutable EpochDomain epoch_{};
 
+    PageRegion ram_region_{};
     uint8_t* ram_data_ = nullptr;
     BipRing ram_ring_{};
 
@@ -265,6 +339,10 @@ private:
 
     uint64_t evicted_gops_ = 0;
     uint64_t pinned_rejections_ = 0;
+    uint64_t epoch_stalls_ = 0;
+
+    alignas(kCacheLineSize) std::atomic<uint64_t> published_oldest_gop_{0};
+    std::atomic<uint64_t> published_next_gop_{0};
 };
 
 } // namespace streamcore

@@ -16,6 +16,7 @@ option(SC_EMBEDDED_PROFILE "Enable embedded profile (-fno-exceptions -fno-rtti)"
 option(SC_ENABLE_ASAN "Enable AddressSanitizer" OFF)
 option(SC_ENABLE_UBSAN "Enable UndefinedBehaviorSanitizer" OFF)
 option(SC_ENABLE_TSAN "Enable ThreadSanitizer" OFF)
+option(SC_BUILD_FUZZERS "Build coverage-guided libFuzzer harnesses (requires Clang)" OFF)
 option(SC_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" ON)
 
 # Reserved phase toggles (implemented in subsequent phases)
@@ -24,6 +25,9 @@ option(SC_BUILD_PYTHON "Build Python bindings (nanobind when available, else C11
 
 if(SC_ENABLE_TSAN AND SC_ENABLE_ASAN)
     message(FATAL_ERROR "SC_ENABLE_TSAN and SC_ENABLE_ASAN cannot be enabled simultaneously.")
+endif()
+if(SC_BUILD_FUZZERS AND NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    message(FATAL_ERROR "SC_BUILD_FUZZERS requires Clang (set CC=clang CXX=clang++).")
 endif()
 
 # ------------------------------------------------------------------------------
@@ -86,12 +90,30 @@ if(_sc_sanitizers AND NOT MSVC)
     string(JOIN "," _sc_san_str ${_sc_sanitizers})
     target_compile_options(streamcore_compile_options INTERFACE
         -fsanitize=${_sc_san_str}
+        -fno-sanitize-recover=all # A UBSan report must fail the test, not just print.
+        # The vptr check needs RTTI, which the runtime libraries are built without.
+        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<BOOL:${SC_ENABLE_UBSAN}>>:-fno-sanitize=vptr>
         -fno-omit-frame-pointer
     )
     target_link_options(streamcore_compile_options INTERFACE
         -fsanitize=${_sc_san_str}
         -fno-omit-frame-pointer
     )
+endif()
+
+if(SC_BUILD_FUZZERS)
+    target_compile_options(streamcore_compile_options INTERFACE -fsanitize=fuzzer-no-link)
+endif()
+
+# Applied to the runtime libraries only; tests and bindings keep the defaults.
+add_library(streamcore_no_exceptions INTERFACE)
+if(MSVC)
+    target_compile_options(streamcore_no_exceptions INTERFACE
+        $<$<COMPILE_LANGUAGE:CXX>:/EHs-c- /GR->)
+    target_compile_definitions(streamcore_no_exceptions INTERFACE _HAS_EXCEPTIONS=0)
+else()
+    target_compile_options(streamcore_no_exceptions INTERFACE
+        $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions -fno-rtti>)
 endif()
 
 # ------------------------------------------------------------------------------
@@ -175,6 +197,7 @@ endif()
 
 if(SC_BUILD_TESTS)
     add_subdirectory(tests)
+    add_subdirectory(fuzz)
 endif()
 
 # ------------------------------------------------------------------------------

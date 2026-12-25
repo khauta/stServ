@@ -16,6 +16,8 @@ target_link_libraries(streamcore_core
     PUBLIC
         streamcore_compile_options
         Threads::Threads
+    PRIVATE
+        $<BUILD_INTERFACE:streamcore_no_exceptions>
 )
 
 set_target_properties(streamcore_core PROPERTIES

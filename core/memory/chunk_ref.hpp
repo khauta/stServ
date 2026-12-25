@@ -1,6 +1,7 @@
 #ifndef STREAMCORE_CORE_MEMORY_CHUNK_REF_HPP
 #define STREAMCORE_CORE_MEMORY_CHUNK_REF_HPP
 
+#include "core/memory/spsc_ring_buffer.hpp"
 #include "core/mux/track_types.hpp"
 
 #include <atomic>
@@ -25,11 +26,12 @@ using ChunkDeleterFn = void (*)(ChunkControlBlock* block, void* ctx) noexcept;
  *     holds at every instant, making lock-free copy/release completely race-free
  *     with respect to GOP lookup and eviction.
  *   - For SlabAllocator-backed chunks, `owner_pin` is nullptr and `deleter`
- *     returns the slot index to the lock-free free queue when `ref_count`
- *     transitions 1 -> 0.
+ *     retires the slot into epoch limbo when `ref_count` transitions 1 -> 0.
+ *
+ * `ref_count` lives on its own cache line so retain/release traffic does not
+ * invalidate the read-only metadata used by epoch-guarded readers.
  */
 struct ChunkControlBlock {
-    std::atomic<uint32_t> ref_count{0};
     std::atomic<uint32_t>* owner_pin = nullptr;
     ChunkDeleterFn deleter = nullptr;
     void* deleter_ctx = nullptr;
@@ -49,6 +51,8 @@ struct ChunkControlBlock {
     uint32_t pool_slot_index = 0;
     uint8_t in_mmap = 0;
     uint8_t valid = 0;
+
+    alignas(kCacheLineSize) std::atomic<uint32_t> ref_count{0};
 };
 
 /**
@@ -108,6 +112,22 @@ public:
         }
         retain_existing(block);
         return adopt_retained(block);
+    }
+
+    /* Retain a slab-backed block observed under an epoch Guard, unless its last
+     * reference is already gone. The Guard keeps the block from being recycled. */
+    [[nodiscard]] static ChunkRef try_retain_guarded(ChunkControlBlock* block) noexcept {
+        if (block == nullptr) {
+            return {};
+        }
+        uint32_t refs = block->ref_count.load(std::memory_order_relaxed);
+        while (refs != 0u) {
+            if (block->ref_count.compare_exchange_weak(refs, refs + 1u, std::memory_order_acquire,
+                                                       std::memory_order_relaxed)) {
+                return adopt_retained(block);
+            }
+        }
+        return {};
     }
 
     /* Transfer ownership out to a C11 ABI view without extra atomic operations. */

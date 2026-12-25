@@ -19,6 +19,17 @@ enum class ErrorCode : int32_t {
     InternalError = -10
 };
 
+/* Timestamps arrive from untrusted peers and containers: never let them overflow. */
+[[nodiscard]] constexpr int64_t saturating_add(int64_t a, int64_t b) noexcept {
+    if (b > 0 && a > INT64_MAX - b) {
+        return INT64_MAX;
+    }
+    if (b < 0 && a < INT64_MIN - b) {
+        return INT64_MIN;
+    }
+    return a + b;
+}
+
 enum TrackMask : uint32_t {
     kTrackNone = 0,
     kTrackAudio = 1u << 0,

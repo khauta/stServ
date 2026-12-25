@@ -9,7 +9,12 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub const MAX_MOOV_BYTES: u64 = 64 * 1024 * 1024;
+#[cfg(not(fuzzing))]
 pub const MAX_SAMPLES_PER_TRACK: usize = 2_000_000;
+/// Tiny files can legitimately declare millions of samples; a lower cap keeps the
+/// fuzzer at useful speed without skipping any code path.
+#[cfg(fuzzing)]
+pub const MAX_SAMPLES_PER_TRACK: usize = 5_000;
 
 #[derive(Debug, Error)]
 pub enum Mp4Error {
@@ -431,7 +436,11 @@ fn parse_co64(co64: &[u8]) -> Result<Vec<u64>, Mp4Error> {
     Ok(out)
 }
 
-fn parse_trak(trak: &[u8]) -> Result<Option<TrackIndex>, Mp4Error> {
+/// Returns `None` without expanding sample tables when `wanted` rejects the kind.
+fn parse_trak(
+    trak: &[u8],
+    wanted: impl Fn(Mp4TrackKind) -> bool,
+) -> Result<Option<TrackIndex>, Mp4Error> {
     let track_id = match find_child(trak, b"tkhd")? {
         Some(tkhd) => parse_tkhd_id(tkhd)?,
         None => 0,
@@ -445,6 +454,9 @@ fn parse_trak(trak: &[u8]) -> Result<Option<TrackIndex>, Mp4Error> {
     let Some(kind) = parse_hdlr_kind(hdlr)? else {
         return Ok(None);
     };
+    if !wanted(kind) {
+        return Ok(None);
+    }
     let Some(mdhd) = find_child(mdia, b"mdhd")? else {
         return Err(Mp4Error::Truncated("mdhd missing"));
     };
@@ -681,7 +693,11 @@ fn build_gops(video: Option<&TrackIndex>, audio: Option<&TrackIndex>) -> Vec<Gop
             let mut end_pts = start_pts;
             let mut min_off = u64::MAX;
             let mut max_end = 0u64;
-            while a_end < audio_samples.len() && audio_samples[a_end].pts_us < limit_pts {
+            // Always consume at least one sample: timestamps saturated at i64::MAX
+            // are never below `limit_pts` and would otherwise loop forever.
+            while a_end < audio_samples.len()
+                && (a_end == a_start || audio_samples[a_end].pts_us < limit_pts)
+            {
                 let s = &audio_samples[a_end];
                 end_pts = end_pts.max(s.pts_us.saturating_add(i64::from(s.duration_us)));
                 min_off = min_off.min(s.file_offset);
@@ -717,7 +733,13 @@ pub fn parse_moov_body(moov_body: &[u8]) -> Result<Mp4MediaIndex, Mp4Error> {
         if &bt == b"mvhd" {
             duration_us = parse_mvhd_duration_us(body)?;
         } else if &bt == b"trak" {
-            if let Some(track) = parse_trak(body)? {
+            // Only the first track of each kind is used. Skipping the rest up front
+            // stops a small file from forcing one huge table expansion per `trak`.
+            let wanted = |kind| match kind {
+                Mp4TrackKind::Video => video.is_none(),
+                Mp4TrackKind::Audio => audio.is_none(),
+            };
+            if let Some(track) = parse_trak(body, wanted)? {
                 match track.kind {
                     Mp4TrackKind::Video if video.is_none() => {
                         if duration_us == 0 {
@@ -761,4 +783,60 @@ pub fn parse_mp4_bytes(file_bytes: &[u8]) -> Result<Mp4MediaIndex, Mp4Error> {
         }
     }
     Err(Mp4Error::MissingMoov)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bx(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = (body.len() as u32 + 8).to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn words(values: &[u32]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_be_bytes()).collect()
+    }
+
+    fn audio_trak(samples: u32, delta: u32) -> Vec<u8> {
+        let mut hdlr = vec![0u8; 8];
+        hdlr.extend_from_slice(b"soun");
+        let stbl = [
+            bx(b"stts", &words(&[0, 1, samples, delta])),
+            bx(b"stsc", &words(&[0, 1, 1, samples, 1])),
+            bx(b"stsz", &words(&[0, 1, samples])),
+            bx(b"stco", &words(&[0, 1, 0])),
+        ]
+        .concat();
+        let mdia = [
+            bx(b"hdlr", &hdlr),
+            bx(b"mdhd", &words(&[0, 0, 0, 1, 1])),
+            bx(b"minf", &bx(b"stbl", &stbl)),
+        ]
+        .concat();
+        bx(b"trak", &bx(b"mdia", &mdia))
+    }
+
+    #[test]
+    fn saturated_audio_timestamps_terminate() {
+        // 180 bytes that previously allocated GOP entries until the process aborted.
+        let file = bx(b"moov", &audio_trak(2200, u32::MAX));
+        assert_eq!(file.len(), 180);
+        let index = parse_mp4_bytes(&file).unwrap();
+        assert!(index.gops.len() <= 2200);
+        assert_eq!(index.gops.last().unwrap().audio_end_sample, 2200);
+    }
+
+    #[test]
+    fn surplus_tracks_are_not_expanded() {
+        let mut body = audio_trak(10, 1);
+        // Surplus track whose tables are invalid: must be skipped, not parsed.
+        let mut hdlr = vec![0u8; 8];
+        hdlr.extend_from_slice(b"soun");
+        body.extend(bx(b"trak", &bx(b"mdia", &bx(b"hdlr", &hdlr))));
+        let index = parse_mp4_bytes(&bx(b"moov", &body)).unwrap();
+        assert_eq!(index.audio.unwrap().samples.len(), 10);
+    }
 }

@@ -2,12 +2,14 @@
 #define STREAMCORE_CORE_MEMORY_SLAB_ALLOCATOR_HPP
 
 #include "core/memory/chunk_ref.hpp"
+#include "core/memory/epoch_domain.hpp"
+#include "core/memory/page_region.hpp"
 #include "core/memory/spsc_ring_buffer.hpp"
 
 #include <atomic>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <new>
 
 namespace streamcore {
@@ -17,10 +19,17 @@ namespace streamcore {
 }
 
 /**
- * Lock-free bounded MPMC slab allocator built on a Vyukov sequence-numbered
- * free-index queue. Pre-allocates both aligned payload blocks and intrusive
- * ChunkControlBlocks once during init(); acquire, commit, fan-out, and release
- * perform zero heap allocations and acquire zero mutexes.
+ * Lock-free fixed-capacity slab allocator with Epoch-Based Reclamation.
+ *
+ * Payloads and control blocks are allocated once in init(). A slab moves
+ *     free -> writable Handle -> published ChunkRef -> limbo -> free
+ * and leaves limbo only after every epoch Guard that could still observe it has
+ * ended, so guarded readers may dereference a slab without touching its refcount.
+ *
+ * Limbo is drained in batches, by acquire(), only when the free list is empty.
+ * acquire() can therefore return an invalid Handle although every ChunkRef has
+ * been dropped, if a reader is still inside a Guard or another thread is
+ * mid-reclaim. That is back-pressure, never a lost slab: retry later.
  */
 class SlabAllocator {
 public:
@@ -42,112 +51,91 @@ public:
     SlabAllocator(SlabAllocator&&) = delete;
     SlabAllocator& operator=(SlabAllocator&&) = delete;
 
-    ErrorCode init(size_t block_size, size_t block_count) noexcept {
-        if (block_size == 0 || block_count == 0) {
+    ErrorCode init(size_t block_size, size_t block_count, uint32_t max_epoch_readers = 64u) noexcept {
+        if (block_size == 0 || block_count == 0 || block_count >= kNil ||
+            block_size > SIZE_MAX / 2u) {
+            return ErrorCode::InvalidArg;
+        }
+        const size_t aligned_bs = align_up(block_size, kCacheLineSize);
+        if (block_count > (SIZE_MAX / 2u) / aligned_bs) {
             return ErrorCode::InvalidArg;
         }
         destroy();
 
-        const size_t aligned_bs = align_up(block_size, kCacheLineSize);
-        if (aligned_bs != 0 && block_count > (SIZE_MAX / aligned_bs)) {
-            return ErrorCode::InvalidArg;
+        const ErrorCode rc = epoch_.init(max_epoch_readers);
+        if (rc != ErrorCode::Ok) {
+            return rc;
         }
-        const size_t total_bytes = aligned_bs * block_count;
-        const size_t q_cap = next_power_of_two(block_count);
-
-        uint8_t* slab = static_cast<uint8_t*>(
-            ::operator new(total_bytes, std::align_val_t(kCacheLineSize), std::nothrow));
-        ChunkControlBlock* blocks = new (std::nothrow) ChunkControlBlock[block_count];
-        QueueSlot* queue = static_cast<QueueSlot*>(
-            ::operator new(q_cap * sizeof(QueueSlot), std::align_val_t(kCacheLineSize), std::nothrow));
-
-        if (slab == nullptr || blocks == nullptr || queue == nullptr) {
-            ::operator delete(slab, std::align_val_t(kCacheLineSize));
-            delete[] blocks;
-            ::operator delete(queue, std::align_val_t(kCacheLineSize));
+        blocks_ = new (std::nothrow) ChunkControlBlock[block_count];
+        next_ = new (std::nothrow) std::atomic<uint32_t>[block_count];
+        if (blocks_ == nullptr || next_ == nullptr || !region_.allocate(aligned_bs * block_count)) {
+            destroy();
             return ErrorCode::NoMemory;
         }
-
-        std::memset(slab, 0, total_bytes);
-        for (size_t i = 0; i < q_cap; ++i) {
-            queue[i].sequence.store(i, std::memory_order_relaxed);
-            queue[i].value = 0;
-        }
-
-        slab_ = slab;
-        blocks_ = blocks;
-        queue_ = queue;
         block_size_ = aligned_bs;
         block_count_ = block_count;
-        queue_mask_ = q_cap - 1;
-        enqueue_pos_.store(0, std::memory_order_relaxed);
-        dequeue_pos_.store(0, std::memory_order_relaxed);
-        in_use_.store(0, std::memory_order_relaxed);
 
         for (size_t i = 0; i < block_count; ++i) {
             blocks_[i].pool_slot_index = static_cast<uint32_t>(i);
             blocks_[i].deleter = &SlabAllocator::on_chunk_release;
             blocks_[i].deleter_ctx = this;
-            blocks_[i].data = slab_ + i * aligned_bs;
-            enqueue_index(static_cast<uint32_t>(i));
+            blocks_[i].data = slab(i);
+            next_[i].store(i + 1u < block_count ? static_cast<uint32_t>(i + 1u) : kNil,
+                           std::memory_order_relaxed);
         }
-
+        pool_poison(region_.data(), region_.size());
+        free_head_.store(pack(0u, 0u), std::memory_order_release);
         return ErrorCode::Ok;
     }
 
+    /* Precondition: no live Handle, ChunkRef, Guard, or registered Reader. */
     void destroy() noexcept {
-        if (slab_ != nullptr) {
-            ::operator delete(slab_, std::align_val_t(kCacheLineSize));
-            slab_ = nullptr;
-        }
+        assert(in_use_.load(std::memory_order_acquire) == 0u);
+        epoch_.destroy();
+        region_.release();
         delete[] blocks_;
         blocks_ = nullptr;
-        if (queue_ != nullptr) {
-            ::operator delete(queue_, std::align_val_t(kCacheLineSize));
-            queue_ = nullptr;
-        }
+        delete[] next_;
+        next_ = nullptr;
         block_size_ = 0;
         block_count_ = 0;
-        queue_mask_ = 0;
-        enqueue_pos_.store(0, std::memory_order_relaxed);
-        dequeue_pos_.store(0, std::memory_order_relaxed);
+        pending_head_ = kNil;
+        pending_target_ = 0;
+        free_head_.store(pack(kNil, 0u), std::memory_order_relaxed);
+        limbo_head_.store(kNil, std::memory_order_relaxed);
         in_use_.store(0, std::memory_order_relaxed);
     }
 
     /* Lock-free acquire of a writable pre-allocated slab slot. */
     [[nodiscard]] Handle acquire() noexcept {
-        uint32_t idx = 0;
-        if (queue_ == nullptr || !dequeue_index(idx)) {
+        if (blocks_ == nullptr) {
             return {};
         }
+        uint32_t idx = pop_free();
+        if (idx == kNil) {
+            reclaim();
+            idx = pop_free();
+            if (idx == kNil) {
+                return {};
+            }
+        }
         in_use_.fetch_add(1, std::memory_order_relaxed);
+        pool_unpoison(slab(idx), block_size_);
         ChunkControlBlock* cb = &blocks_[idx];
         cb->ref_count.store(1, std::memory_order_relaxed);
-        cb->owner_pin = nullptr;
-        cb->deleter = &SlabAllocator::on_chunk_release;
-        cb->deleter_ctx = this;
         cb->size = 0;
         cb->aligned_size = block_size_;
         cb->valid = 1;
-        cb->in_mmap = 0;
-        Handle h;
-        h.writable_data = slab_ + static_cast<size_t>(idx) * block_size_;
-        h.block_capacity = block_size_;
-        h.block = cb;
-        return h;
+        return Handle{slab(idx), block_size_, cb};
     }
 
     /* Publish a filled slab slot as an immutable zero-copy ChunkRef. */
     [[nodiscard]] ChunkRef commit(Handle& handle, const ChunkDesc& desc, size_t len) noexcept {
         if (!handle.valid() || len > handle.block_capacity) {
-            if (handle.valid()) {
-                ChunkRef::release_raw(handle.block);
-                handle = {};
-            }
+            cancel(handle);
             return {};
         }
         ChunkControlBlock* cb = handle.block;
-        cb->data = handle.writable_data;
         cb->size = len;
         cb->pts_us = desc.pts_us;
         cb->dts_us = desc.dts_us;
@@ -159,79 +147,151 @@ public:
         return ChunkRef::adopt_retained(cb);
     }
 
+    /* Return an uncommitted slab. A Handle must end in commit() or cancel(). */
+    void cancel(Handle& handle) noexcept {
+        if (handle.valid()) {
+            ChunkRef::release_raw(handle.block);
+        }
+        handle = {};
+    }
+
+    /* Move slabs whose grace period has ended back to the free list. */
+    void reclaim() noexcept {
+        if (reclaiming_.exchange(true, std::memory_order_acquire)) {
+            return; // Another thread is already draining limbo.
+        }
+        recycle_pending_if_safe();
+        if (pending_head_ == kNil) {
+            // Everything taken here was unlinked before the epoch is advanced.
+            pending_head_ = limbo_head_.exchange(kNil, std::memory_order_acquire);
+            if (pending_head_ != kNil) {
+                pending_target_ = epoch_.advance();
+                recycle_pending_if_safe();
+            }
+        }
+        reclaiming_.store(false, std::memory_order_release);
+    }
+
+    [[nodiscard]] EpochDomain& epoch() noexcept { return epoch_; }
     [[nodiscard]] size_t block_size() const noexcept { return block_size_; }
     [[nodiscard]] size_t block_count() const noexcept { return block_count_; }
+    /* Slabs owned by a Handle or ChunkRef (excludes slabs waiting in limbo). */
     [[nodiscard]] size_t in_use_count() const noexcept {
         return in_use_.load(std::memory_order_acquire);
     }
 
 private:
-    struct QueueSlot {
-        std::atomic<size_t> sequence{0};
-        uint32_t value = 0;
-    };
+    static constexpr uint32_t kNil = UINT32_MAX;
 
+    /* The 32-bit tag defeats ABA unless exactly 2^32 head updates occur while
+     * one thread is suspended between its load and its CAS. */
+    [[nodiscard]] static constexpr uint64_t pack(uint32_t index, uint32_t tag) noexcept {
+        return (static_cast<uint64_t>(tag) << 32u) | index;
+    }
+    [[nodiscard]] static constexpr uint32_t index_of(uint64_t h) noexcept {
+        return static_cast<uint32_t>(h & 0xFFFFFFFFu);
+    }
+    [[nodiscard]] static constexpr uint32_t tag_of(uint64_t h) noexcept {
+        return static_cast<uint32_t>(h >> 32u);
+    }
+
+    [[nodiscard]] uint8_t* slab(size_t idx) const noexcept {
+        return region_.data() + idx * block_size_;
+    }
+
+    [[nodiscard]] uint32_t pop_free() noexcept {
+        uint64_t head = free_head_.load(std::memory_order_acquire);
+        while (index_of(head) != kNil) {
+            const uint32_t idx = index_of(head);
+            const uint32_t next = next_[idx].load(std::memory_order_relaxed);
+            if (free_head_.compare_exchange_weak(head, pack(next, tag_of(head) + 1u),
+                                                 std::memory_order_acquire,
+                                                 std::memory_order_acquire)) {
+                return idx;
+            }
+        }
+        return kNil;
+    }
+
+    void recycle_pending_if_safe() noexcept {
+        if (pending_head_ == kNil || !epoch_.grace_elapsed(pending_target_)) {
+            return;
+        }
+        uint32_t tail = pending_head_;
+        for (;;) {
+            pool_poison(slab(tail), block_size_);
+            const uint32_t next = next_[tail].load(std::memory_order_relaxed);
+            if (next == kNil) {
+                break;
+            }
+            tail = next;
+        }
+        uint64_t head = free_head_.load(std::memory_order_relaxed);
+        do {
+            next_[tail].store(index_of(head), std::memory_order_relaxed);
+        } while (!free_head_.compare_exchange_weak(head, pack(pending_head_, tag_of(head) + 1u),
+                                                   std::memory_order_release,
+                                                   std::memory_order_relaxed));
+        pending_head_ = kNil;
+    }
+
+    /* Last reference dropped. Guarded readers may still be reading the block, so
+     * only the side-table link is written here, never the block or its payload. */
     static void on_chunk_release(ChunkControlBlock* block, void* ctx) noexcept {
         auto* self = static_cast<SlabAllocator*>(ctx);
-        block->valid = 0;
         const uint32_t idx = block->pool_slot_index;
+        uint32_t head = self->limbo_head_.load(std::memory_order_relaxed);
+        do {
+            self->next_[idx].store(head, std::memory_order_relaxed);
+        } while (!self->limbo_head_.compare_exchange_weak(head, idx, std::memory_order_release,
+                                                          std::memory_order_relaxed));
         self->in_use_.fetch_sub(1, std::memory_order_release);
-        self->enqueue_index(idx);
     }
 
-    void enqueue_index(uint32_t value) noexcept {
-        QueueSlot* slot = nullptr;
-        size_t pos = enqueue_pos_.load(std::memory_order_relaxed);
-        for (;;) {
-            slot = &queue_[pos & queue_mask_];
-            const size_t seq = slot->sequence.load(std::memory_order_acquire);
-            const intptr_t diff = static_cast<intptr_t>(seq) - static_cast<intptr_t>(pos);
-            if (diff == 0) {
-                if (enqueue_pos_.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed)) {
-                    break;
-                }
-            } else if (diff < 0) {
-                return;
-            } else {
-                pos = enqueue_pos_.load(std::memory_order_relaxed);
-            }
-        }
-        slot->value = value;
-        slot->sequence.store(pos + 1, std::memory_order_release);
-    }
-
-    bool dequeue_index(uint32_t& out) noexcept {
-        QueueSlot* slot = nullptr;
-        size_t pos = dequeue_pos_.load(std::memory_order_relaxed);
-        for (;;) {
-            slot = &queue_[pos & queue_mask_];
-            const size_t seq = slot->sequence.load(std::memory_order_acquire);
-            const intptr_t diff = static_cast<intptr_t>(seq) - static_cast<intptr_t>(pos + 1);
-            if (diff == 0) {
-                if (dequeue_pos_.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed)) {
-                    break;
-                }
-            } else if (diff < 0) {
-                return false;
-            } else {
-                pos = dequeue_pos_.load(std::memory_order_relaxed);
-            }
-        }
-        out = slot->value;
-        slot->sequence.store(pos + queue_mask_ + 1, std::memory_order_release);
-        return true;
-    }
-
-    uint8_t* slab_ = nullptr;
+    EpochDomain epoch_{};
+    PageRegion region_{};
     ChunkControlBlock* blocks_ = nullptr;
-    QueueSlot* queue_ = nullptr;
+    std::atomic<uint32_t>* next_ = nullptr;
     size_t block_size_ = 0;
     size_t block_count_ = 0;
-    size_t queue_mask_ = 0;
 
-    alignas(kCacheLineSize) std::atomic<size_t> enqueue_pos_{0};
-    alignas(kCacheLineSize) std::atomic<size_t> dequeue_pos_{0};
+    alignas(kCacheLineSize) std::atomic<uint64_t> free_head_{pack(kNil, 0u)};
+    alignas(kCacheLineSize) std::atomic<uint32_t> limbo_head_{kNil};
     alignas(kCacheLineSize) std::atomic<size_t> in_use_{0};
+    alignas(kCacheLineSize) std::atomic<bool> reclaiming_{false};
+    uint32_t pending_head_ = kNil;  // Guarded by reclaiming_.
+    uint64_t pending_target_ = 0;   // Guarded by reclaiming_.
+};
+
+/**
+ * Atomically replaceable owner of one slab-backed chunk (e.g. "latest frame").
+ * peek() costs no refcount update; the result is valid only within the Guard,
+ * which must belong to the epoch domain of the slab's SlabAllocator.
+ */
+class EpochChunkCell {
+public:
+    EpochChunkCell() noexcept = default;
+    ~EpochChunkCell() noexcept { store({}); }
+    EpochChunkCell(const EpochChunkCell&) = delete;
+    EpochChunkCell& operator=(const EpochChunkCell&) = delete;
+    EpochChunkCell(EpochChunkCell&&) = delete;
+    EpochChunkCell& operator=(EpochChunkCell&&) = delete;
+
+    void store(ChunkRef next) noexcept {
+        ChunkRef::release_raw(cell_.exchange(next.detach(), std::memory_order_seq_cst));
+    }
+
+    [[nodiscard]] const ChunkControlBlock* peek(const EpochDomain::Guard&) const noexcept {
+        return cell_.load(std::memory_order_seq_cst);
+    }
+
+    /* Extend a chunk's life beyond the Guard; empty if its last owner just left. */
+    [[nodiscard]] ChunkRef acquire(const EpochDomain::Guard&) const noexcept {
+        return ChunkRef::try_retain_guarded(cell_.load(std::memory_order_seq_cst));
+    }
+
+private:
+    std::atomic<ChunkControlBlock*> cell_{nullptr};
 };
 
 } // namespace streamcore

@@ -232,3 +232,20 @@ fn rust_moq_codec_matches_wire_spec_and_crc32c() {
     let (_, sp, _) = moq::decode_frame(&seek_wire).unwrap();
     assert_eq!(moq::decode_control_seek(sp).unwrap(), 5_555_000);
 }
+
+#[test]
+fn audio_channel_mismatch_never_touches_memory_past_the_slice() {
+    let mut cfg = EngineConfig::default();
+    cfg.ring_cache_bytes = 64 * 1024;
+    cfg.audio_channels = 2;
+    let engine = Engine::new(&cfg).unwrap();
+    assert_eq!(engine.write_audio_pcm(&[7.0f32; 512], 2), 256);
+
+    // Claiming mono on a stereo engine used to write 2x the slice length.
+    let mut buf = [0.0f32; 256];
+    let (head, tail) = buf.split_at_mut(128);
+    assert_eq!(engine.read_audio_pcm(head, 1), 0);
+    assert!(tail.iter().all(|s| *s == 0.0));
+    assert_eq!(engine.write_audio_pcm(head, 1), 0);
+    assert_eq!(engine.read_audio_pcm(&mut buf, 2), 128);
+}

@@ -20,6 +20,10 @@ add_executable(test_gop_arena test_gop_arena.cpp)
 target_link_libraries(test_gop_arena PRIVATE streamcore_core)
 add_test(NAME gop_arena COMMAND test_gop_arena)
 
+add_executable(test_epoch_reclamation test_epoch_reclamation.cpp)
+target_link_libraries(test_epoch_reclamation PRIVATE streamcore_core)
+add_test(NAME epoch_reclamation COMMAND test_epoch_reclamation)
+
 add_executable(test_audio_dsp test_audio_dsp.cpp)
 target_link_libraries(test_audio_dsp PRIVATE streamcore_core)
 add_test(NAME audio_dsp COMMAND test_audio_dsp)

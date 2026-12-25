@@ -132,7 +132,7 @@ void FanoutRouter::seed_history_locked(ClientSlot& slot,
         return;
     }
 
-    const int64_t target_pts = latest.end_pts_us + start_offset_us;
+    const int64_t target_pts = saturating_add(latest.end_pts_us, start_offset_us);
     GopEntry cur;
     if (arena.find_gop_by_pts(target_pts, &cur) != ErrorCode::Ok) {
         if (arena.find_gop_by_id(arena.oldest_gop_id(), &cur) != ErrorCode::Ok) {

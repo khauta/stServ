@@ -30,9 +30,18 @@ cmake --preset debug && cmake --build --preset debug && ctest --preset debug --o
 # Optimized Release build (shared libstreamcore.so with strict 28-symbol ABI)
 cmake --preset release && cmake --build --preset release && ctest --preset release --output-on-failure
 
-# AddressSanitizer + UndefinedBehaviorSanitizer (10 C++ tests; Python skipped under ASan)
+# AddressSanitizer + UndefinedBehaviorSanitizer (Python skipped under ASan)
 cmake --preset asan-ubsan && cmake --build --preset asan-ubsan && ctest --preset asan-ubsan --output-on-failure
 
+# Coverage-guided fuzzing (Clang). Other presets run the same harnesses on seeded inputs.
+cmake --preset fuzz && cmake --build --preset fuzz
+mkdir -p corpus && build/fuzz/fuzz/fuzz_gop_arena corpus -max_total_time=60 -max_len=2048
+
+# MP4 parser fuzzing and FFI ownership checks (nightly Rust)
+(cd services/ott-origin && cargo +nightly fuzz run mp4_parser -- -max_total_time=60 -print_funcs=0)
+cargo +nightly miri test -p streamcore --test miri_ownership
+
+# If TSan aborts with "unexpected memory mapping", prefix ctest with `setarch -R`.
 # ThreadSanitizer (verifies lock-free SPSC, ChunkRef, GOP arena, FanoutRouter, epoll wake)
 cmake --preset tsan && cmake --build --preset tsan && ctest --preset tsan --output-on-failure
 

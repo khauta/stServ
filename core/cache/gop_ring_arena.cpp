@@ -26,7 +26,8 @@ constexpr uint32_t kDefaultMaxChunks = 65536u;
 } // namespace
 
 ErrorCode GopRingArena::init(const GopArenaConfig& cfg) noexcept {
-    if (cfg.ram_budget_bytes < kMinRamBudget) {
+    if (cfg.ram_budget_bytes < kMinRamBudget || cfg.ram_budget_bytes > SIZE_MAX / 2u ||
+        cfg.mmap_spillover_bytes > SIZE_MAX / 2u) {
         return ErrorCode::InvalidArg;
     }
 
@@ -49,21 +50,21 @@ ErrorCode GopRingArena::init(const GopArenaConfig& cfg) noexcept {
             est < 256u ? 256u : (est > kDefaultMaxChunks ? kDefaultMaxChunks : static_cast<uint32_t>(est));
     }
 
-    uint8_t* ram = static_cast<uint8_t*>(
-        ::operator new(ram_cap, std::align_val_t(kCacheLineSize), std::nothrow));
+    const ErrorCode epoch_rc = epoch_.init(cfg.max_epoch_readers);
+    if (epoch_rc != ErrorCode::Ok) {
+        return epoch_rc;
+    }
     GopSlot* gops = new (std::nothrow) GopSlot[max_gops];
     ChunkControlBlock* chunks = new (std::nothrow) ChunkControlBlock[max_chunks];
 
-    if (ram == nullptr || gops == nullptr || chunks == nullptr) {
-        ::operator delete(ram, std::align_val_t(kCacheLineSize));
+    if (gops == nullptr || chunks == nullptr || !ram_region_.allocate(ram_cap)) {
         delete[] gops;
         delete[] chunks;
         return ErrorCode::NoMemory;
     }
 
-    std::memset(ram, 0, ram_cap);
-
-    ram_data_ = ram;
+    ram_data_ = ram_region_.data();
+    pool_poison(ram_data_, ram_cap);
     ram_ring_.reset(ram_cap);
     gop_slots_ = gops;
     chunk_slots_ = chunks;
@@ -81,10 +82,11 @@ ErrorCode GopRingArena::init(const GopArenaConfig& cfg) noexcept {
     live_spilled_gops_ = 0;
     evicted_gops_ = 0;
     pinned_rejections_ = 0;
+    epoch_stalls_ = 0;
 
     if (cfg.enable_mmap_spillover && cfg.mmap_spillover_bytes > 0) {
         if (!init_mmap_spillover(cfg)) {
-            ::operator delete(ram_data_, std::align_val_t(kCacheLineSize));
+            ram_region_.release();
             ram_data_ = nullptr;
             delete[] gop_slots_;
             gop_slots_ = nullptr;
@@ -101,11 +103,12 @@ ErrorCode GopRingArena::init(const GopArenaConfig& cfg) noexcept {
 }
 
 void GopRingArena::destroy() noexcept {
+    epoch_.destroy();
     destroy_mmap_spillover();
-    if (ram_data_ != nullptr) {
-        ::operator delete(ram_data_, std::align_val_t(kCacheLineSize));
-        ram_data_ = nullptr;
-    }
+    ram_region_.release();
+    ram_data_ = nullptr;
+    published_oldest_gop_.store(0, std::memory_order_relaxed);
+    published_next_gop_.store(0, std::memory_order_relaxed);
     delete[] gop_slots_;
     gop_slots_ = nullptr;
     delete[] chunk_slots_;
@@ -148,6 +151,7 @@ bool GopRingArena::init_mmap_spillover(const GopArenaConfig& cfg) noexcept {
     mmap_fd_ = fd;
     mmap_enabled_ = true;
     mmap_ring_.reset(cap);
+    pool_poison(mmap_data_, mmap_capacity_);
     return true;
 #else
     (void)cfg;
@@ -158,6 +162,7 @@ bool GopRingArena::init_mmap_spillover(const GopArenaConfig& cfg) noexcept {
 void GopRingArena::destroy_mmap_spillover() noexcept {
 #if SC_HAVE_POSIX_MMAP
     if (mmap_data_ != nullptr) {
+        pool_unpoison(mmap_data_, mmap_capacity_);
         ::munmap(mmap_data_, mmap_capacity_);
         mmap_data_ = nullptr;
     }
@@ -189,6 +194,35 @@ GopEntry GopRingArena::snapshot_gop(const GopSlot& slot) noexcept {
     return entry;
 }
 
+/**
+ * Make a GOP unreachable to lock-free readers and prove nobody is using it.
+ * On success the caller owns its memory exclusively and must then either evict
+ * it or move it and relink. On failure its contents are untouched and it stays
+ * visible to the mutex-guarded lookups; if it was already unlinked it stays so,
+ * which lets the next attempt resume instead of competing with new readers.
+ */
+bool GopRingArena::quiesce_gop(GopSlot& gop) noexcept {
+    if (gop.active_refs.load(std::memory_order_acquire) != 0) {
+        ++pinned_rejections_;
+        return false;
+    }
+    if (gop.quiesce_target == 0) {
+        gop.live_key.store(0, std::memory_order_seq_cst);
+        gop.quiesce_target = epoch_.advance();
+    }
+    if (!epoch_.wait_for_grace(gop.quiesce_target)) {
+        ++pinned_rejections_;
+        ++epoch_stalls_;
+        return false;
+    }
+    // A reader may have promoted a view to a ChunkRef before the grace period ended.
+    if (gop.active_refs.load(std::memory_order_acquire) != 0) {
+        ++pinned_rejections_;
+        return false;
+    }
+    return true;
+}
+
 ErrorCode GopRingArena::ensure_metadata_capacity(bool need_new_gop) noexcept {
     while ((next_chunk_index_ - oldest_chunk_index_) >= max_chunks_) {
         if (next_gop_id_ == oldest_gop_id_) {
@@ -215,8 +249,7 @@ ErrorCode GopRingArena::evict_oldest_spilled_gop() noexcept {
         return ErrorCode::NotFound;
     }
     GopSlot& gop = *gop_slot(oldest_gop_id_);
-    if (gop.active_refs.load(std::memory_order_acquire) != 0) {
-        ++pinned_rejections_;
+    if (!quiesce_gop(gop)) {
         return ErrorCode::ArenaPinned;
     }
 
@@ -224,6 +257,7 @@ ErrorCode GopRingArena::evict_oldest_spilled_gop() noexcept {
     for (uint64_t i = 0; i < count; ++i) {
         ChunkControlBlock& cb = *chunk_slot(oldest_chunk_index_);
         const size_t removed = cb.aligned_size;
+        pool_poison(cb.data, removed);
         cb.valid = 0;
         cb.owner_pin = nullptr;
         cb.data = nullptr;
@@ -244,6 +278,7 @@ ErrorCode GopRingArena::evict_oldest_spilled_gop() noexcept {
     ++oldest_gop_id_;
     --live_spilled_gops_;
     ++evicted_gops_;
+    published_oldest_gop_.store(oldest_gop_id_, std::memory_order_release);
     return ErrorCode::Ok;
 }
 
@@ -256,8 +291,7 @@ ErrorCode GopRingArena::evict_oldest_global_gop() noexcept {
     }
     // No spilled GOPs exist; evict oldest RAM GOP permanently (do not spill).
     GopSlot& gop = *gop_slot(oldest_ram_gop_id_);
-    if (gop.active_refs.load(std::memory_order_acquire) != 0) {
-        ++pinned_rejections_;
+    if (!quiesce_gop(gop)) {
         return ErrorCode::ArenaPinned;
     }
 
@@ -265,6 +299,7 @@ ErrorCode GopRingArena::evict_oldest_global_gop() noexcept {
     for (uint64_t i = 0; i < count; ++i) {
         ChunkControlBlock& cb = *chunk_slot(oldest_ram_chunk_index_);
         const size_t removed = cb.aligned_size;
+        pool_poison(cb.data, removed);
         cb.valid = 0;
         cb.owner_pin = nullptr;
         cb.data = nullptr;
@@ -284,6 +319,7 @@ ErrorCode GopRingArena::evict_oldest_global_gop() noexcept {
     ++oldest_ram_gop_id_;
     ++oldest_gop_id_;
     ++evicted_gops_;
+    published_oldest_gop_.store(oldest_gop_id_, std::memory_order_release);
     return ErrorCode::Ok;
 }
 
@@ -348,7 +384,9 @@ ErrorCode GopRingArena::spill_gop_to_mmap(GopSlot& gop) noexcept {
                                      will_wrap)) {
             return ErrorCode::MmapError;
         }
+        pool_unpoison(mmap_data_ + off, cb.size);
         std::memcpy(mmap_data_ + off, cb.data, cb.size);
+        pool_poison(cb.data, cb.aligned_size);
         mmap_ring_.commit(off, cb.aligned_size, will_wrap);
 
         const size_t removed_ram = cb.aligned_size;
@@ -382,17 +420,18 @@ ErrorCode GopRingArena::evict_or_spill_oldest_ram_gop() noexcept {
         return ErrorCode::NotFound;
     }
     GopSlot& gop = *gop_slot(oldest_ram_gop_id_);
-    if (gop.active_refs.load(std::memory_order_acquire) != 0) {
-        ++pinned_rejections_;
+    if (!quiesce_gop(gop)) {
         return ErrorCode::ArenaPinned;
     }
 
     if (mmap_enabled_) {
         ErrorCode spill_rc = spill_gop_to_mmap(gop);
         if (spill_rc == ErrorCode::Ok) {
+            relink_gop(gop); // Reachable again, now at its mmap address.
             return ErrorCode::Ok;
         }
         if (spill_rc == ErrorCode::ArenaPinned) {
+            relink_gop(gop);
             return ErrorCode::ArenaPinned;
         }
         // Oversized GOP cannot fit in mmap spillover: drain unpinned spilled GOPs
@@ -400,6 +439,7 @@ ErrorCode GopRingArena::evict_or_spill_oldest_ram_gop() noexcept {
         while (live_spilled_gops_ > 0) {
             ErrorCode ev_rc = evict_oldest_spilled_gop();
             if (ev_rc != ErrorCode::Ok) {
+                relink_gop(gop);
                 return ev_rc;
             }
         }
@@ -409,6 +449,7 @@ ErrorCode GopRingArena::evict_or_spill_oldest_ram_gop() noexcept {
     for (uint64_t i = 0; i < count; ++i) {
         ChunkControlBlock& cb = *chunk_slot(oldest_ram_chunk_index_);
         const size_t removed = cb.aligned_size;
+        pool_poison(cb.data, removed);
         cb.valid = 0;
         cb.owner_pin = nullptr;
         cb.data = nullptr;
@@ -429,6 +470,7 @@ ErrorCode GopRingArena::evict_or_spill_oldest_ram_gop() noexcept {
     ++oldest_ram_gop_id_;
     ++oldest_gop_id_;
     ++evicted_gops_;
+    published_oldest_gop_.store(oldest_gop_id_, std::memory_order_release);
     return ErrorCode::Ok;
 }
 
@@ -503,6 +545,7 @@ ErrorCode GopRingArena::append_chunk(const ChunkDesc& desc,
         }
     }
 
+    pool_unpoison(ram_data_ + offset, len);
     if (len > 0) {
         std::memcpy(ram_data_ + offset, payload, len);
     }
@@ -518,7 +561,7 @@ ErrorCode GopRingArena::append_chunk(const ChunkDesc& desc,
         gop->active_refs.store(0, std::memory_order_relaxed);
         gop->gop_id = gid;
         gop->start_pts_us = desc.pts_us;
-        gop->end_pts_us = desc.pts_us + static_cast<int64_t>(desc.duration_us);
+        gop->end_pts_us = saturating_add(desc.pts_us, static_cast<int64_t>(desc.duration_us));
         gop->byte_offset = static_cast<uint64_t>(offset);
         gop->byte_length = static_cast<uint64_t>(aligned_len);
         gop->audio_sync_offset = 0;
@@ -533,7 +576,7 @@ ErrorCode GopRingArena::append_chunk(const ChunkDesc& desc,
         }
     } else {
         gop = gop_slot(next_gop_id_ - 1);
-        const int64_t chunk_end_pts = desc.pts_us + static_cast<int64_t>(desc.duration_us);
+        const int64_t chunk_end_pts = saturating_add(desc.pts_us, static_cast<int64_t>(desc.duration_us));
         if (chunk_end_pts > gop->end_pts_us) {
             gop->end_pts_us = chunk_end_pts;
         }
@@ -567,6 +610,13 @@ ErrorCode GopRingArena::append_chunk(const ChunkDesc& desc,
     cb->pool_slot_index = static_cast<uint32_t>(cidx % max_chunks_);
     cb->in_mmap = 0;
     cb->valid = 1;
+
+    // Publish to lock-free readers only after the control block is complete.
+    gop->published_chunks.store(gop->chunk_count, std::memory_order_release);
+    if (open_new_gop) {
+        relink_gop(*gop);
+        published_next_gop_.store(next_gop_id_, std::memory_order_release);
+    }
 
     if (out_ref != nullptr) {
         // Under index_mutex_, increment owner_pin before ref_count to preserve invariant.
@@ -723,6 +773,39 @@ ErrorCode GopRingArena::get_gop_chunks(uint64_t gop_id,
     return ErrorCode::Ok;
 }
 
+ErrorCode GopRingArena::view_chunk(const EpochDomain::Guard& guard,
+                                   uint64_t gop_id,
+                                   uint64_t ordinal_in_gop,
+                                   ChunkView* out_view) const noexcept {
+    if (out_view == nullptr || !guard.protects(epoch_)) {
+        return ErrorCode::InvalidArg;
+    }
+    *out_view = ChunkView{};
+    if (gop_id >= published_next_gop_.load(std::memory_order_acquire)) {
+        return ErrorCode::WouldBlock;
+    }
+    // seq_cst pairs with the unlink in quiesce_gop(). If the key matches, the slot
+    // and its chunks cannot be recycled until the guard ends.
+    const GopSlot& gop = *gop_slot(gop_id);
+    if (gop.live_key.load(std::memory_order_seq_cst) != gop_id + 1u) {
+        return ErrorCode::NotFound;
+    }
+    if (ordinal_in_gop >= gop.published_chunks.load(std::memory_order_acquire)) {
+        return ErrorCode::WouldBlock;
+    }
+    *out_view = ChunkView(const_cast<ChunkControlBlock*>(chunk_slot(gop.first_chunk_index + ordinal_in_gop)));
+    return ErrorCode::Ok;
+}
+
+ChunkRef GopRingArena::retain(const EpochDomain::Guard& guard, const ChunkView& view) const noexcept {
+    if (!view || !guard.protects(epoch_)) {
+        return {};
+    }
+    // The guard blocks reclamation, so pinning cannot race with reuse; a writer
+    // mid-eviction re-checks active_refs after the grace period and backs off.
+    return ChunkRef::retain_from_live(view.block_);
+}
+
 bool GopRingArena::has_gops() const noexcept {
     std::lock_guard<std::mutex> lock(index_mutex_);
     return next_gop_id_ > oldest_gop_id_;
@@ -748,6 +831,7 @@ GopArenaStats GopRingArena::stats() const noexcept {
     s.spilled_gops = live_spilled_gops_;
     s.evicted_gops = evicted_gops_;
     s.pinned_rejections = pinned_rejections_;
+    s.epoch_stalls = epoch_stalls_;
     s.live_gops = next_gop_id_ - oldest_gop_id_;
     s.live_chunks = next_chunk_index_ - oldest_chunk_index_;
     return s;

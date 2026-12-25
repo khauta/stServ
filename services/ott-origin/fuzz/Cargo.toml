@@ -1,0 +1,24 @@
+# Coverage-guided fuzzing of the MP4 container parser. Kept out of the main
+# workspace because it needs nightly:  cargo +nightly fuzz run mp4_parser
+[package]
+name = "ott-origin-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2.0"
+
+[[bin]]
+name = "mp4_parser"
+path = "fuzz_targets/mp4_parser.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

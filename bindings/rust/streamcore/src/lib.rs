@@ -17,6 +17,7 @@ use std::ops::Deref;
 use std::pin::Pin;
 use std::ptr::{self, NonNull};
 use std::slice;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
@@ -28,11 +29,31 @@ use tokio::sync::Notify;
 struct EngineInner {
     raw: NonNull<sys::sc_engine_t>,
     notify: Arc<Notify>,
+    audio_channels: usize,
+    audio_writer_busy: AtomicBool,
+    audio_reader_busy: AtomicBool,
+}
+
+/// Non-blocking claim on one end of the single-producer/single-consumer audio
+/// ring. `Engine` is `Clone + Sync`, so exclusivity cannot be proven statically.
+struct AudioEnd<'a>(&'a AtomicBool);
+
+impl<'a> AudioEnd<'a> {
+    fn claim(flag: &'a AtomicBool) -> Option<Self> {
+        (!flag.swap(true, Ordering::Acquire)).then_some(Self(flag))
+    }
+}
+
+impl Drop for AudioEnd<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 // Safety: All StreamCore C11 ABI functions synchronize internal mutable state
-// (arena index mutex, per-client router mutexes, FSM mutex, lock-free SPSC ring,
-// and atomic latency offsets).
+// (arena index mutex, per-client router mutexes, FSM mutex, and atomic latency
+// offsets). The SPSC audio ring permits one producer and one consumer only, which
+// `AudioEnd` enforces for every call made through this crate.
 unsafe impl Send for EngineInner {}
 unsafe impl Sync for EngineInner {}
 
@@ -90,6 +111,9 @@ impl Engine {
             inner: Arc::new(EngineInner {
                 raw,
                 notify: Arc::new(Notify::new()),
+                audio_channels: cfg.audio_channels as usize,
+                audio_writer_busy: AtomicBool::new(false),
+                audio_reader_busy: AtomicBool::new(false),
             }),
         })
     }
@@ -208,10 +232,18 @@ impl Engine {
     }
 
     /// Lock-free RT-safe PCM write into the SPSC audio ring.
+    ///
+    /// Returns 0 without writing if `channels` differs from the engine's configured
+    /// channel count, or if another thread is writing at this instant.
     pub fn write_audio_pcm(&self, interleaved_pcm: &[f32], channels: usize) -> usize {
-        if channels == 0 {
+        // The C ABI derives the slice length from the engine's own channel count,
+        // so a smaller caller-supplied value would read past the end of the slice.
+        if channels == 0 || channels != self.inner.audio_channels {
             return 0;
         }
+        let Some(_end) = AudioEnd::claim(&self.inner.audio_writer_busy) else {
+            return 0;
+        };
         let frames = interleaved_pcm.len() / channels;
         unsafe {
             sys::sc_engine_audio_write_pcm(self.inner.raw.as_ptr(), interleaved_pcm.as_ptr(), frames)
@@ -219,10 +251,15 @@ impl Engine {
     }
 
     /// Lock-free RT-safe PCM read from the SPSC audio ring.
+    ///
+    /// Returns 0 without reading under the same conditions as [`Self::write_audio_pcm`].
     pub fn read_audio_pcm(&self, out_interleaved_pcm: &mut [f32], channels: usize) -> usize {
-        if channels == 0 {
+        if channels == 0 || channels != self.inner.audio_channels {
             return 0;
         }
+        let Some(_end) = AudioEnd::claim(&self.inner.audio_reader_busy) else {
+            return 0;
+        };
         let frames = out_interleaved_pcm.len() / channels;
         unsafe {
             sys::sc_engine_audio_read_pcm(
