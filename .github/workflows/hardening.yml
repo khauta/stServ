@@ -1,0 +1,81 @@
+name: hardening
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 3 * * *" # Nightly run fuzzes for longer.
+
+permissions:
+  contents: read
+
+env:
+  FUZZ_SECONDS: ${{ github.event_name == 'schedule' && 1800 || 60 }}
+
+jobs:
+  cpp:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [release, embedded, asan-ubsan, tsan]
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build python3-dev
+      # GCC 13's TSan runtime aborts under the high-entropy ASLR of recent kernels.
+      - run: sudo sysctl vm.mmap_rnd_bits=28
+      - run: cmake --preset ${{ matrix.preset }} ${{ matrix.preset == 'release' && ' ' || '-DSC_BUILD_PYTHON=OFF' }}
+      - run: cmake --build --preset ${{ matrix.preset }}
+      - run: ctest --preset ${{ matrix.preset }} --timeout 300
+
+  fuzz-cpp:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [fuzz_gop_arena, fuzz_slab_allocator, fuzz_moq_frame, fuzz_c_abi]
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build clang libclang-rt-18-dev llvm
+      - run: cmake --preset fuzz
+      - run: cmake --build --preset fuzz --target ${{ matrix.target }}
+      - run: mkdir -p corpus && build/fuzz/fuzz/${{ matrix.target }} corpus -max_total_time=$FUZZ_SECONDS -max_len=2048 -timeout=10
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: crash-${{ matrix.target }}
+          path: |
+            crash-*
+            timeout-*
+            oom-*
+
+  rust:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y cmake ffmpeg libclang-dev
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable test --locked --workspace
+
+  miri:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y cmake libclang-dev
+      - run: rustup toolchain install nightly --profile minimal -c miri -c rust-src
+      - run: cargo +nightly miri test --locked -p streamcore --test miri_ownership
+
+  fuzz-mp4:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly --profile minimal
+      - run: cargo +nightly install cargo-fuzz --locked
+      - working-directory: services/ott-origin
+        run: cargo +nightly fuzz run mp4_parser -- -max_total_time=$FUZZ_SECONDS -max_len=65536 -timeout=25 -print_funcs=0
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: crash-mp4_parser
+          path: services/ott-origin/fuzz/artifacts
