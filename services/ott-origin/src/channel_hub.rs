@@ -42,8 +42,19 @@ pub struct OriginState {
 
 impl OriginState {
     pub fn new(storage_dir: PathBuf, cache_bytes: usize, max_clients: u32) -> Result<Self> {
+        let max_upload = crate::upload::max_upload_bytes_from_env()?;
+        Self::new_with_upload_limit(storage_dir, cache_bytes, max_clients, max_upload)
+    }
+
+    pub fn new_with_upload_limit(
+        storage_dir: PathBuf,
+        cache_bytes: usize,
+        max_clients: u32,
+        max_upload_bytes: u64,
+    ) -> Result<Self> {
         let minter = Arc::new(JitChunkMinter::new());
-        let uploads = UploadPipeline::start(storage_dir, 64, Arc::clone(&minter))?;
+        let uploads =
+            UploadPipeline::start_with_limit(storage_dir, 64, Arc::clone(&minter), max_upload_bytes)?;
         Ok(Self {
             cache_bytes,
             max_clients,

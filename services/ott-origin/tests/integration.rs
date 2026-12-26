@@ -705,3 +705,169 @@ async fn cmaf_packager_emits_ffmpeg_decodable_video_and_audio_segments() {
         String::from_utf8_lossy(&a_dec.stderr)
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn streaming_upload_exceeds_2mib_limit_and_enforces_cap() {
+    use ott_origin::upload::{max_upload_bytes_from_env, DEFAULT_MAX_UPLOAD_BYTES};
+    assert_eq!(DEFAULT_MAX_UPLOAD_BYTES, 10u64 * 1024 * 1024 * 1024);
+    assert_eq!(max_upload_bytes_from_env().unwrap(), DEFAULT_MAX_UPLOAD_BYTES);
+
+    // 1. Build a valid > 3 MiB MP4 (above Axum's default 2 MiB body limit) by
+    //    appending a valid ISO BMFF `free` box to a real ffmpeg MP4.
+    let tmp = TempDir::new("stream_big");
+    let storage = tmp.path().join("storage");
+    let mp4_path = tmp.path().join("big.mp4");
+    generate_real_mp4(&mp4_path, true, 2, 440);
+    let mut big_bytes = std::fs::read(&mp4_path).unwrap();
+    let pad_total: u32 = 3 * 1024 * 1024;
+    big_bytes.extend_from_slice(&pad_total.to_be_bytes());
+    big_bytes.extend_from_slice(b"free");
+    big_bytes.resize(big_bytes.len() + (pad_total as usize - 8), 0x42);
+    assert!(big_bytes.len() > 3 * 1024 * 1024);
+
+    let expected_sha = {
+        let mut h = Sha256::new();
+        h.update(&big_bytes);
+        hex::encode(h.finalize())
+    };
+
+    let state = OriginState::new_with_upload_limit(
+        storage.clone(),
+        4 * 1024 * 1024,
+        8,
+        16 * 1024 * 1024,
+    )
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(state)).await;
+    });
+
+    let (st, body) = http_call(
+        addr,
+        Method::POST,
+        "/v1/uploads?filename=big_over_2mb.mp4&normalize=false",
+        Some("video/mp4"),
+        Bytes::from(big_bytes.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "upload >2 MiB must not be rejected by body limit");
+    let id = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["asset_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut ready = false;
+    for _ in 0..100 {
+        let (_, b) = http_call(
+            addr,
+            Method::GET,
+            &format!("/v1/uploads/{id}"),
+            None,
+            Bytes::new(),
+        )
+        .await;
+        let cur: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        if cur["status"] == "Ready" {
+            assert_eq!(cur["sha256"].as_str().unwrap(), expected_sha);
+            assert_eq!(cur["size_bytes"].as_u64().unwrap(), big_bytes.len() as u64);
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(ready);
+    let parts: Vec<_> = std::fs::read_dir(&storage)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().to_string_lossy().ends_with(".upload.part"))
+        .collect();
+    assert!(parts.is_empty(), "leftover temp files after commit: {parts:?}");
+
+    // 2. Enforced custom limit (1024 B): 2048 B upload returns 413 & leaves 0 files.
+    let cap_tmp = TempDir::new("stream_cap");
+    let cap_storage = cap_tmp.path().join("storage");
+    let cap_state = OriginState::new_with_upload_limit(
+        cap_storage.clone(),
+        1024 * 1024,
+        4,
+        1024,
+    )
+    .unwrap();
+    let cap_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cap_addr = cap_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(cap_listener, build_router(cap_state)).await;
+    });
+
+    let (st_cap, _) = http_call(
+        cap_addr,
+        Method::POST,
+        "/v1/uploads?filename=too_big.mp4",
+        Some("video/mp4"),
+        Bytes::from(vec![0xAAu8; 2048]),
+    )
+    .await;
+    assert_eq!(st_cap, StatusCode::PAYLOAD_TOO_LARGE);
+    let leftovers: Vec<_> = std::fs::read_dir(&cap_storage).unwrap().collect();
+    assert!(leftovers.is_empty(), "expected clean storage dir after 413, found {leftovers:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn streaming_upload_cleans_temp_file_on_client_disconnect() {
+    use tokio::io::AsyncWriteExt;
+
+    let tmp = TempDir::new("stream_drop");
+    let storage = tmp.path().join("storage");
+    let state = OriginState::new_with_upload_limit(
+        storage.clone(),
+        1024 * 1024,
+        4,
+        10 * 1024 * 1024,
+    )
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(state)).await;
+    });
+
+    // Send incomplete HTTP body claiming 200 KB, then wait for .upload.part to
+    // materialize on disk (proving direct disk streaming), then disconnect abruptly.
+    let mut sock = TcpStream::connect(addr).await.unwrap();
+    let req_hdr = format!(
+        "POST /v1/uploads?filename=aborted.mp4 HTTP/1.1\r\nHost: {addr}\r\nContent-Type: video/mp4\r\nContent-Length: 200000\r\n\r\n"
+    );
+    sock.write_all(req_hdr.as_bytes()).await.unwrap();
+    sock.write_all(&vec![0x55u8; 4096]).await.unwrap();
+    sock.flush().await.unwrap();
+
+    let mut saw_part_file = false;
+    for _ in 0..50 {
+        let has_part = std::fs::read_dir(&storage)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.path().to_string_lossy().ends_with(".upload.part"));
+        if has_part {
+            saw_part_file = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(saw_part_file, "expected partial upload file to be streamed directly to disk");
+
+    // Abrupt client disconnect.
+    drop(sock);
+
+    let mut cleaned = false;
+    for _ in 0..100 {
+        let count = std::fs::read_dir(&storage).unwrap().count();
+        if count == 0 {
+            cleaned = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(cleaned, "partial .upload.part file was not cleaned up on client disconnect");
+}

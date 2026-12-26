@@ -4,7 +4,7 @@ use crate::channel_hub::{format_fsm, OriginState};
 use crate::cmaf::{self, CmafSample, CmafTrackInit, CmafTrackKind};
 use crate::playout::EpgEntry;
 use axum::body::Body;
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -111,7 +111,7 @@ pub fn build_router(state: OriginState) -> Router {
         .route("/v1/channels/{id}/switch-vod", post(switch_vod))
         .route("/v1/channels/{id}/mint", post(mint_jit))
         .route("/v1/channels/{id}/stream", get(stream_channel))
-        .route("/v1/uploads", post(create_upload))
+        .route("/v1/uploads", post(create_upload).layer(DefaultBodyLimit::disable()))
         .route("/v1/uploads/{id}", get(get_upload))
         .route("/v1/assets", get(list_assets))
         .route("/v1/assets/{id}/cmaf/init.mp4", get(cmaf_init))
@@ -305,11 +305,19 @@ async fn stream_channel(
 async fn create_upload(
     State(state): State<OriginState>,
     Query(q): Query<UploadQuery>,
-    body: Bytes,
+    body: Body,
 ) -> Response {
-    match state.uploads.submit(q.filename, body, q.normalize).await {
+    let stream = body.into_data_stream();
+    match state.uploads.submit_stream(q.filename, stream, q.normalize).await {
         Ok(rec) => (StatusCode::ACCEPTED, Json(rec)).into_response(),
-        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+        Err(crate::upload::StreamUploadError::TooLarge { .. }) => {
+            err_resp(StatusCode::PAYLOAD_TOO_LARGE, "upload exceeded maximum allowed size")
+        }
+        Err(e @ crate::upload::StreamUploadError::Empty)
+        | Err(e @ crate::upload::StreamUploadError::Stream(_)) => {
+            err_resp(StatusCode::BAD_REQUEST, e)
+        }
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 
