@@ -208,6 +208,19 @@ curl -fsS "http://127.0.0.1:8080/v1/channels/linear-1/stream?tracks=av&offset_ms
 
 To push live `"MOQ1"` frames into `POST /v1/channels/linear-1/ingest`, encode each chunk with `streamcore::moq::encode_frame` (Rust) or `moq_encode_frame` (C++), ensuring valid CRC-32C trailers (corrupted frames return HTTP `400`).
 
+To also serve the feed as Low-Latency HLS, upload the encoder's CMAF init segment once, then publish over a single long-lived chunked request:
+
+```bash
+curl -fsS -X PUT --data-binary @init.mp4 http://127.0.0.1:8080/v1/channels/linear-1/hls/init
+encoder | curl -fsS -X POST -T - http://127.0.0.1:8080/v1/channels/linear-1/ingest
+# Play: http://127.0.0.1:8080/v1/channels/linear-1/hls/master.m3u8
+```
+
+- Each frame must be one MP4 sample (length-prefixed H.264/HEVC, raw AAC) lasting at most 334 ms, in decode order. Frames that cannot be packaged are counted in `hls_rejected_frames` in the channel telemetry.
+- A channel accepts one publisher at a time (`409` otherwise) and drops one that is silent for 10 s.
+- Use keyframes every 2-4 s; longer GOPs are split, which delays joining. Only live ingest is packaged, not EPG or minted VOD.
+- Apple players require HTTP/2 for low-latency mode, so put a TLS/HTTP/2 proxy or CDN in front.
+
 ---
 
 ## Recipe 8 — Embedded Linux / DSP Static Deployment (`-fno-exceptions -fno-rtti`)

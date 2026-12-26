@@ -2,6 +2,7 @@
 //! `streamcore::Engine`, `LiveIngestState`, and `LinearPlayoutScheduler`.
 
 use crate::jit_minter::JitChunkMinter;
+use crate::live_hls::LiveHls;
 use crate::live_ingest::LiveIngestState;
 use crate::playout::LinearPlayoutScheduler;
 use crate::upload::UploadPipeline;
@@ -28,6 +29,7 @@ pub struct Channel {
     pub id: String,
     pub engine: Engine,
     pub live_ingest: LiveIngestState,
+    pub live_hls: LiveHls,
     pub playout: Mutex<LinearPlayoutScheduler>,
 }
 
@@ -84,6 +86,7 @@ impl OriginState {
             id: channel_id.to_string(),
             engine,
             live_ingest: LiveIngestState::new(),
+            live_hls: LiveHls::default(),
             playout: Mutex::new(LinearPlayoutScheduler::new()),
         });
         map.insert(channel_id.to_string(), Arc::clone(&ch));

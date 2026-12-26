@@ -2,6 +2,9 @@
 
 use crate::channel_hub::{format_fsm, OriginState};
 use crate::cmaf::{self, CmafSample, CmafTrackInit, CmafTrackKind};
+use crate::live_hls::LiveHlsError;
+use crate::manifest;
+use crate::mp4::Mp4TrackKind;
 use crate::playout::EpgEntry;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
@@ -71,6 +74,14 @@ fn default_video_track() -> String {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct HlsReloadQuery {
+    #[serde(rename = "_HLS_msn")]
+    pub msn: Option<u64>,
+    #[serde(rename = "_HLS_part")]
+    pub part: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct StreamQuery {
     #[serde(default = "default_tracks")]
     pub tracks: String,
@@ -91,6 +102,7 @@ pub struct ChannelTelemetryResp {
     pub arena_bytes_used: u64,
     pub arena_bytes_capacity: u64,
     pub live_ingest: crate::live_ingest::LiveIngestStats,
+    pub hls_rejected_frames: u64,
     pub playout: crate::playout::PlayoutStatus,
     pub origin_fetch: crate::jit_minter::OriginFetchStats,
 }
@@ -105,6 +117,12 @@ pub fn build_router(state: OriginState) -> Router {
         .route("/v1/channels", get(list_channels).post(create_channel))
         .route("/v1/channels/{id}/telemetry", get(channel_telemetry))
         .route("/v1/channels/{id}/ingest", post(ingest_live))
+        .route("/v1/channels/{id}/hls/init", put(put_live_init))
+        .route("/v1/channels/{id}/hls/master.m3u8", get(live_master))
+        .route("/v1/channels/{id}/hls/{track}/playlist.m3u8", get(live_playlist))
+        .route("/v1/channels/{id}/hls/{track}/init.mp4", get(live_init))
+        .route("/v1/channels/{id}/hls/{track}/seg/{name}", get(live_segment))
+        .route("/v1/channels/{id}/hls/{track}/part/{name}", get(live_part))
         .route("/v1/channels/{id}/epg", put(put_epg).get(get_epg))
         .route("/v1/channels/{id}/epg/step", post(step_epg))
         .route("/v1/channels/{id}/switch-live", post(switch_live))
@@ -118,6 +136,7 @@ pub fn build_router(state: OriginState) -> Router {
         .route("/v1/assets/{id}/cmaf/seg/{gop_id}", get(cmaf_segment))
         .route("/v1/assets/{id}/cmaf/master.m3u8", get(cmaf_master))
         .route("/v1/assets/{id}/cmaf/playlist.m3u8", get(cmaf_playlist))
+        .route("/v1/assets/{id}/cmaf/manifest.mpd", get(cmaf_dash_manifest))
         .with_state(state)
 }
 
@@ -161,6 +180,7 @@ async fn channel_telemetry(
         arena_bytes_used: tel.arena_bytes_used,
         arena_bytes_capacity: tel.arena_bytes_capacity,
         live_ingest: ch.live_ingest.stats(),
+        hls_rejected_frames: ch.live_hls.rejected_frames(),
         playout: ch.playout.lock().await.status(),
         origin_fetch: state.minter.stats(),
     };
@@ -170,15 +190,163 @@ async fn channel_telemetry(
 async fn ingest_live(
     State(state): State<OriginState>,
     Path(id): Path<String>,
-    body: Bytes,
+    body: Body,
 ) -> Response {
     let ch = match state.get_or_create_channel(&id).await {
         Ok(c) => c,
         Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
-    match ch.live_ingest.ingest_moq_stream(&body, &ch.engine) {
+    let Some(mut session) = ch.live_ingest.begin(&ch.engine, &ch.live_hls) else {
+        return err_resp(StatusCode::CONFLICT, "channel already has an active publisher");
+    };
+    let mut data = body.into_data_stream();
+    loop {
+        // A silent publisher would otherwise hold the channel against its own reconnect.
+        let next = tokio::time::timeout(PUBLISHER_IDLE_TIMEOUT, futures_util::StreamExt::next(&mut data));
+        match next.await {
+            Err(_) => return err_resp(StatusCode::REQUEST_TIMEOUT, "publisher idle"),
+            Ok(None) => break,
+            Ok(Some(Err(e))) => return err_resp(StatusCode::BAD_REQUEST, e),
+            Ok(Some(Ok(block))) => {
+                if let Err(e) = session.feed(&block) {
+                    return err_resp(StatusCode::BAD_REQUEST, e);
+                }
+            }
+        }
+    }
+    match session.finish() {
         Ok(stats) => Json(stats).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+fn live_err(e: LiveHlsError) -> Response {
+    let status = match e {
+        LiveHlsError::BadInit(_) | LiveHlsError::TooFarAhead => StatusCode::BAD_REQUEST,
+        LiveHlsError::InitConflict => StatusCode::CONFLICT,
+        LiveHlsError::NotConfigured | LiveHlsError::NoMedia | LiveHlsError::NotFound => StatusCode::NOT_FOUND,
+        LiveHlsError::Timeout => StatusCode::SERVICE_UNAVAILABLE,
+    };
+    err_resp(status, e)
+}
+
+fn media_resp(content_type: &'static str, cache: &'static str, body: impl Into<Body>) -> Response {
+    let headers = [
+        (axum::http::header::CONTENT_TYPE, content_type),
+        (axum::http::header::CACHE_CONTROL, cache),
+    ];
+    (headers, body.into()).into_response()
+}
+
+const PUBLISHER_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const M3U8: &str = "application/vnd.apple.mpegurl";
+const NO_CACHE: &str = "no-cache";
+const LIVE_MEDIA_CACHE: &str = "public, max-age=60";
+
+/// Resolve `{id}` and `{track}` of a live HLS route.
+async fn live_track(
+    state: &OriginState,
+    id: &str,
+    track: &str,
+) -> Result<(std::sync::Arc<crate::channel_hub::Channel>, CmafTrackKind, &'static str), Response> {
+    let (kind, mime) = match track {
+        "video" => (CmafTrackKind::Video, "video/mp4"),
+        "audio" => (CmafTrackKind::Audio, "audio/mp4"),
+        _ => return Err(err_resp(StatusCode::NOT_FOUND, "unknown track")),
+    };
+    match state.get_channel(id).await {
+        Some(ch) => Ok((ch, kind, mime)),
+        None => Err(err_resp(StatusCode::NOT_FOUND, "channel not found")),
+    }
+}
+
+/// Publishers upload their CMAF init segment here to enable HLS for the channel.
+async fn put_live_init(State(state): State<OriginState>, Path(id): Path<String>, body: Bytes) -> Response {
+    let ch = match state.get_or_create_channel(&id).await {
+        Ok(c) => c,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    match ch.live_hls.configure(&body) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => live_err(e),
+    }
+}
+
+async fn live_master(State(state): State<OriginState>, Path(id): Path<String>) -> Response {
+    let Some(ch) = state.get_channel(&id).await else {
+        return err_resp(StatusCode::NOT_FOUND, "channel not found");
+    };
+    match ch.live_hls.multivariant_playlist() {
+        Ok(m) => media_resp(M3U8, NO_CACHE, m),
+        Err(e) => live_err(e),
+    }
+}
+
+async fn live_playlist(
+    State(state): State<OriginState>,
+    Path((id, track)): Path<(String, String)>,
+    Query(q): Query<HlsReloadQuery>,
+) -> Response {
+    let at = match (q.msn, q.part) {
+        (None, Some(_)) => return err_resp(StatusCode::BAD_REQUEST, "_HLS_part requires _HLS_msn"),
+        (msn, part) => msn.map(|m| (m, part)),
+    };
+    let (ch, kind, _) = match live_track(&state, &id, &track).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match ch.live_hls.playlist(kind, at).await {
+        Ok(m) => media_resp(M3U8, NO_CACHE, m),
+        Err(e) => live_err(e),
+    }
+}
+
+async fn live_init(State(state): State<OriginState>, Path((id, track)): Path<(String, String)>) -> Response {
+    let (ch, kind, mime) = match live_track(&state, &id, &track).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match ch.live_hls.init_segment(kind) {
+        Ok(b) => media_resp(mime, NO_CACHE, b),
+        Err(e) => live_err(e),
+    }
+}
+
+async fn live_segment(
+    State(state): State<OriginState>,
+    Path((id, track, name)): Path<(String, String, String)>,
+) -> Response {
+    let Some(msn) = name.strip_suffix(".m4s").and_then(|n| n.parse().ok()) else {
+        return err_resp(StatusCode::NOT_FOUND, "expected {msn}.m4s");
+    };
+    let (ch, kind, mime) = match live_track(&state, &id, &track).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match ch.live_hls.segment(kind, msn) {
+        Ok(parts) => media_resp(mime, LIVE_MEDIA_CACHE, parts.concat()),
+        Err(e) => live_err(e),
+    }
+}
+
+async fn live_part(
+    State(state): State<OriginState>,
+    Path((id, track, name)): Path<(String, String, String)>,
+) -> Response {
+    let parsed = name
+        .strip_suffix(".m4s")
+        .and_then(|n| n.split_once('.'))
+        .and_then(|(m, p)| Some((m.parse().ok()?, p.parse().ok()?)));
+    let Some((msn, part)) = parsed else {
+        return err_resp(StatusCode::NOT_FOUND, "expected {msn}.{part}.m4s");
+    };
+    let (ch, kind, mime) = match live_track(&state, &id, &track).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match ch.live_hls.part(kind, msn, part).await {
+        Ok(b) => media_resp(mime, LIVE_MEDIA_CACHE, b),
+        Err(e) => live_err(e),
     }
 }
 
@@ -514,6 +682,17 @@ fn build_cmaf_segment_from_ranges(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
+async fn cmaf_dash_manifest(State(state): State<OriginState>, Path(id): Path<String>) -> Response {
+    let (_url, _total, index) = match resolve_ready_asset(&state, &id).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match manifest::render_dash_mpd(&index) {
+        Ok(mpd) => media_resp("application/dash+xml", NO_CACHE, mpd),
+        Err(e) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e),
+    }
+}
+
 async fn cmaf_segment(
     State(state): State<OriginState>,
     Path((id, gop_param)): Path<(String, String)>,
@@ -636,20 +815,21 @@ async fn cmaf_playlist(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let track_q = if q.track == "audio" || q.track == "a" { "audio" } else { "video" };
-    if track_q == "audio" && index.audio.is_none() {
-        return err_resp(StatusCode::NOT_FOUND, "asset has no audio track");
-    }
-    if track_q == "video" && index.video.is_none() {
-        return err_resp(StatusCode::NOT_FOUND, "asset has no video track");
-    }
+    let (track_q, kind) = match q.track.as_str() {
+        "audio" | "a" => ("audio", Mp4TrackKind::Audio),
+        _ => ("video", Mp4TrackKind::Video),
+    };
+    let (track, spans) = match manifest::track_timeline(&index, kind) {
+        Ok(v) => v,
+        Err(e @ manifest::ManifestError::MissingTrack(_)) => return err_resp(StatusCode::NOT_FOUND, e),
+        Err(e) => return err_resp(StatusCode::UNPROCESSABLE_ENTITY, e),
+    };
     let init_uri = format!("init.mp4?tracks={track_q}");
-    let segs: Vec<(String, f64)> = index
-        .gops
+    let segs: Vec<(String, f64)> = spans
         .iter()
-        .map(|g| {
-            let dur = ((g.end_pts_us.saturating_sub(g.start_pts_us)).max(0) as f64) / 1_000_000.0;
-            (format!("seg/{}.m4s?track={track_q}", g.gop_id), dur)
+        .map(|s| {
+            let secs = s.duration_ticks as f64 / f64::from(track.timescale);
+            (format!("seg/{}.m4s?track={track_q}", s.number), secs)
         })
         .collect();
     let m3u8 = cmaf::render_hls_media_playlist(&init_uri, &segs, 0, false);

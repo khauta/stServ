@@ -1290,3 +1290,234 @@ async fn cmaf_master_playlist_syncs_independent_video_and_audio_tracks() {
     assert!(ott_origin::cmaf::parse_media_segment(&v_res.1).is_ok());
     assert!(ott_origin::cmaf::parse_media_segment(&a_res.1).is_ok());
 }
+
+async fn start_origin(tmp: &TempDir) -> std::net::SocketAddr {
+    let state = OriginState::new(tmp.path().join("storage"), 8 * 1024 * 1024, 16).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(state)).await;
+    });
+    addr
+}
+
+async fn get_ok(addr: std::net::SocketAddr, path: &str) -> Bytes {
+    let (status, body) = http_call(addr, Method::GET, path, None, Bytes::new()).await;
+    assert_eq!(status, StatusCode::OK, "{path}: {}", String::from_utf8_lossy(&body));
+    body
+}
+
+async fn upload_ready(addr: std::net::SocketAddr, file: &Path) -> String {
+    let body = Bytes::from(std::fs::read(file).unwrap());
+    let (st, b) = http_call(addr, Method::POST, "/v1/uploads", None, body).await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let id = serde_json::from_slice::<serde_json::Value>(&b).unwrap()["asset_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for _ in 0..100 {
+        let rec = get_ok(addr, &format!("/v1/uploads/{id}")).await;
+        if serde_json::from_slice::<serde_json::Value>(&rec).unwrap()["status"] == "Ready" {
+            return id;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("upload did not become ready");
+}
+
+/// Decode one stream with ffmpeg and return (pts in ms, frame MD5) per frame.
+async fn decode_md5(input: String, pre: &'static [&'static str], map: &'static str) -> Vec<(i64, String)> {
+    tokio::task::spawn_blocking(move || {
+        let out = Command::new("ffmpeg")
+            .args(["-v", "error"])
+            .args(pre)
+            .args(["-i", &input, "-map", map, "-fps_mode", "passthrough", "-enc_time_base", "1:1000"])
+            .args(["-f", "framemd5", "-"])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && err.is_empty(), "ffmpeg on {input}: {err}");
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .map(|l| {
+                let f: Vec<_> = l.split(',').map(str::trim).collect();
+                (f[2].parse().unwrap(), f[5].to_string())
+            })
+            .collect()
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dash_manifest_plays_frame_exact_in_ffmpeg() {
+    let tmp = TempDir::new("dash");
+    let src = tmp.path().join("src.mp4");
+    generate_real_mp4(&src, true, 4, 440);
+    let addr = start_origin(&tmp).await;
+    let id = upload_ready(addr, &src).await;
+
+    let mpd = String::from_utf8(get_ok(addr, &format!("/v1/assets/{id}/cmaf/manifest.mpd")).await.to_vec()).unwrap();
+    assert!(mpd.contains(r#"mimeType="video/mp4""#) && mpd.contains(r#"codecs="avc1."#), "{mpd}");
+    assert!(mpd.contains(r#"codecs="mp4a.40.2" audioSamplingRate="48000""#), "{mpd}");
+    assert!(mpd.contains(r#"r="3"/>"#), "four equal video GOPs collapse into one run: {mpd}");
+
+    // The source's B-frame reorder delay must be gone: presentation starts at exactly 0.
+    let seg0 = get_ok(addr, &format!("/v1/assets/{id}/cmaf/seg/0.m4s?track=video")).await;
+    let seg0 = ott_origin::cmaf::parse_media_segment(&seg0).unwrap();
+    assert_eq!(seg0.base_media_decode_time, 0);
+    assert_eq!(seg0.samples[0].composition_time_offset, 0);
+
+    // Identical pictures, identically spaced. The constant offset is ffmpeg's: its
+    // demuxer adds the reorder delay whenever `trun` offsets are negative, including
+    // for files written by ffmpeg itself.
+    let url = format!("http://{addr}/v1/assets/{id}/cmaf/manifest.mpd");
+    let expected = decode_md5(src.display().to_string(), &[], "0:v").await;
+    assert_eq!(expected.len(), 60);
+    let mut played = decode_md5(url.clone(), &[], "0:v").await;
+    let shift = played[0].0;
+    assert!(shift <= 67, "at most one 15 fps frame of reorder delay, got {shift} ms");
+    for (got, want) in played.iter_mut().zip(&expected) {
+        got.0 -= shift;
+        assert!((got.0 - want.0).abs() <= 1); // Millisecond rounding.
+        got.0 = want.0;
+    }
+    assert_eq!(played, expected);
+    assert!(!decode_md5(url, &[], "0:a").await.is_empty());
+
+    // Every segment the audio playlist lists must exist, with its own real duration.
+    let base = format!("/v1/assets/{id}/cmaf");
+    let list = get_ok(addr, &format!("{base}/playlist.m3u8?track=audio")).await;
+    let list = String::from_utf8(list.to_vec()).unwrap();
+    let mut listed = 0.0f64;
+    for line in list.lines() {
+        if let Some(d) = line.strip_prefix("#EXTINF:") {
+            listed += d.trim_end_matches(',').parse::<f64>().unwrap();
+        } else if !line.starts_with('#') {
+            get_ok(addr, &format!("{base}/{line}")).await;
+        }
+    }
+    let index = mp4::parse_mp4_bytes(&std::fs::read(&src).unwrap()).unwrap();
+    let audio = index.audio.unwrap();
+    let ticks: u64 = audio.samples.iter().map(|s| u64::from(s.duration_ticks)).sum();
+    assert!((listed - ticks as f64 / f64::from(audio.timescale)).abs() < 0.001);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn live_ll_hls_parts_arrive_while_publishing_and_decode_exactly() {
+    let tmp = TempDir::new("llhls");
+    let src = tmp.path().join("src.mp4");
+    generate_real_mp4(&src, true, 6, 440);
+    let file = std::fs::read(&src).unwrap();
+    let index = mp4::parse_mp4_bytes(&file).unwrap();
+    let addr = start_origin(&tmp).await;
+    let id = upload_ready(addr, &src).await;
+
+    // Publisher step 1: codec configuration.
+    let init = get_ok(addr, &format!("/v1/assets/{id}/cmaf/init.mp4")).await;
+    let (st, _) = http_call(addr, Method::PUT, "/v1/channels/tv/hls/init", None, init).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (st, _) = http_call(addr, Method::GET, "/v1/channels/tv/hls/video/playlist.m3u8", None, Bytes::new()).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Publisher step 2: one long chunked POST, three times faster than real time.
+    let mut frames = Vec::new();
+    for (track, mask, video) in [(&index.video, TrackMask::VIDEO, true), (&index.audio, TrackMask::AUDIO, false)] {
+        for s in &track.as_ref().unwrap().samples {
+            let (frame_type, flags) = match (video, s.is_sync) {
+                (true, true) => (FrameType::VideoI, ChunkFlags::VIDEO.bits() | ChunkFlags::KEYFRAME.bits()),
+                (true, false) => (FrameType::VideoP, ChunkFlags::VIDEO.bits()),
+                (false, _) => (FrameType::Audio, ChunkFlags::AUDIO.bits()),
+            };
+            let payload = &file[s.file_offset as usize..][..s.size as usize];
+            let hdr = MoqObjectHeader {
+                msg_type: MoqMsgType::Object,
+                track_mask: mask.bits() as u8,
+                frame_type: frame_type as u8,
+                flags,
+                gop_id: 0,
+                chunk_index: 0,
+                pts_us: s.dts_us + (i64::from(s.cto_ticks) * 1_000_000) / i64::from(track.as_ref().unwrap().timescale),
+                duration_us: s.duration_us,
+                payload_len: s.size,
+            };
+            frames.push((s.dts_us, moq::encode_frame(&hdr, payload).unwrap()));
+        }
+    }
+    frames.sort_by_key(|f| f.0);
+    let wire: Vec<u8> = frames.into_iter().flat_map(|f| f.1).collect();
+    // Split without regard to frame boundaries, as a network would.
+    let blocks: Vec<_> = wire.chunks(wire.len() / 100 + 1).map(Bytes::copy_from_slice).collect();
+    let paced = futures_util::StreamExt::then(futures_util::stream::iter(blocks), |b| async move {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        Ok::<_, std::io::Error>(b)
+    });
+    let publisher = tokio::spawn(async move {
+        let io = TokioIo::new(TcpStream::connect(addr).await.unwrap());
+        let (mut tx, conn) = hyper::client::conn::http1::handshake(io).await.unwrap();
+        tokio::spawn(conn);
+        let req = Request::post("/v1/channels/tv/ingest")
+            .header(header::HOST, "origin")
+            .body(Body::from_stream(paced))
+            .unwrap();
+        tx.send_request(req).await.unwrap().status()
+    });
+
+    // Player: follow the live edge part by part; every request at the edge blocks.
+    let mut got = [Vec::new(), Vec::new()];
+    let mut parts_while_live = 0;
+    for (track, samples, out) in [
+        ("video", index.video.as_ref().unwrap().samples.len(), 0),
+        ("audio", index.audio.as_ref().unwrap().samples.len(), 1),
+    ] {
+        let base = format!("/v1/channels/tv/hls/{track}");
+        while http_call(addr, Method::GET, &format!("{base}/playlist.m3u8"), None, Bytes::new()).await.0 != StatusCode::OK {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        got[out].extend_from_slice(&get_ok(addr, &format!("{base}/init.mp4")).await);
+        let (mut msn, mut part, mut seen) = (0u64, 0usize, 0usize);
+        while seen < samples {
+            let path = format!("{base}/part/{msn}.{part}.m4s");
+            let (st, data) = http_call(addr, Method::GET, &path, None, Bytes::new()).await;
+            if st == StatusCode::NOT_FOUND {
+                // Segment closed: it must now be served whole, as the sum of its parts.
+                assert!(part > 0, "{path}");
+                let whole = get_ok(addr, &format!("{base}/seg/{msn}.m4s")).await;
+                assert!(got[out].ends_with(&whole));
+                (msn, part) = (msn + 1, 0);
+                continue;
+            }
+            assert_eq!(st, StatusCode::OK);
+            seen += ott_origin::cmaf::parse_media_segment(&data).unwrap().samples.len();
+            got[out].extend_from_slice(&data);
+            parts_while_live += usize::from(!publisher.is_finished());
+            part += 1;
+        }
+        assert_eq!(seen, samples);
+    }
+    assert!(parts_while_live >= 10, "parts must be available before the publisher finishes");
+    assert_eq!(publisher.await.unwrap(), StatusCode::OK);
+
+    let expected = decode_md5(src.display().to_string(), &[], "0:v").await;
+    let video = tmp.path().join("live_video.mp4");
+    std::fs::write(&video, &got[0]).unwrap();
+    assert_eq!(decode_md5(video.display().to_string(), &[], "0:v").await, expected);
+    let audio = tmp.path().join("live_audio.mp4");
+    std::fs::write(&audio, &got[1]).unwrap();
+    assert!(!decode_md5(audio.display().to_string(), &[], "0:a").await.is_empty());
+
+    // An independent HLS client resolves the multivariant playlist and both renditions.
+    let master = format!("http://{addr}/v1/channels/tv/hls/master.m3u8");
+    let text = String::from_utf8(get_ok(addr, "/v1/channels/tv/hls/master.m3u8").await.to_vec()).unwrap();
+    assert!(text.contains(",mp4a.40.2\",RESOLUTION=320x240,AUDIO=\"audio\""), "{text}");
+    const FROM_START: &[&str] = &["-live_start_index", "0", "-t", "3"];
+    assert_eq!(decode_md5(master.clone(), FROM_START, "0:v").await, expected[..45]);
+    assert!(!decode_md5(master, FROM_START, "0:a").await.is_empty());
+
+    let (st, _) = http_call(
+        addr, Method::GET, "/v1/channels/tv/hls/video/playlist.m3u8?_HLS_part=1", None, Bytes::new(),
+    ).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+}

@@ -7,6 +7,9 @@ use libfuzzer_sys::fuzz_target;
 #[allow(dead_code)]
 #[path = "../../src/mp4.rs"]
 mod mp4;
+#[allow(dead_code)]
+#[path = "../../src/manifest.rs"]
+mod manifest;
 
 fn check(index: &mp4::Mp4MediaIndex) {
     let video = index.video.as_ref().map_or(0, |t| t.samples.len());
@@ -26,6 +29,11 @@ fn check(index: &mp4::Mp4MediaIndex) {
             assert!(s.file_offset.checked_add(u64::from(s.size)).is_some());
         }
     }
+    if let Ok(mpd) = manifest::render_dash_mpd(index) {
+        // Codec strings come from the file: they must never break out of the XML.
+        assert_eq!(mpd.matches('<').count(), mpd.matches('>').count());
+        assert_eq!(mpd.matches('"').count() % 2, 0);
+    }
     let _ = index.find_gop_by_pts(i64::MIN);
     let _ = index.find_gop_by_pts(i64::MAX);
 }
@@ -34,6 +42,7 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(index) = mp4::parse_mp4_bytes(data) {
         check(&index);
     }
+    let _ = manifest::codec_string(data);
     // Also enter below the outer header so mutations reach the sample tables.
     if let Ok(index) = mp4::parse_moov_body(data) {
         check(&index);

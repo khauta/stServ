@@ -462,6 +462,29 @@ fn parse_co64(co64: &[u8]) -> Result<Vec<u64>, Mp4Error> {
     Ok(out)
 }
 
+/// `media_time` of the first non-empty edit, in track timescale units.
+fn first_edit_media_time(trak: &[u8]) -> Result<Option<i64>, Mp4Error> {
+    let Some(edts) = find_child(trak, b"edts")? else {
+        return Ok(None);
+    };
+    let Some(elst) = find_child(edts, b"elst")? else {
+        return Ok(None);
+    };
+    let v1 = elst.first() == Some(&1);
+    let entry_len = if v1 { 20 } else { 12 };
+    for entry in elst.get(8..).unwrap_or(&[]).chunks_exact(entry_len) {
+        let media_time = if v1 {
+            read_u64(entry, 8)? as i64
+        } else {
+            i64::from(read_i32(entry, 4)?)
+        };
+        if media_time >= 0 {
+            return Ok(Some(media_time));
+        }
+    }
+    Ok(None)
+}
+
 /// Returns `None` without expanding sample tables when `wanted` rejects the kind.
 fn parse_trak(
     trak: &[u8],
@@ -607,6 +630,19 @@ fn parse_trak(
             }
         }
         cto_ticks.resize(sample_count, 0i64);
+    }
+
+    // B-frame files delay every PTS by the reorder depth and undo it with an edit
+    // list. CMAF output carries no edit list, so apply that shift here or video
+    // would play late relative to audio. Longer edits trim content; leave those.
+    if kind == Mp4TrackKind::Video {
+        if let Some(shift) = first_edit_media_time(trak)? {
+            if shift <= cto_ticks[0] {
+                for cto in &mut cto_ticks {
+                    *cto -= shift;
+                }
+            }
+        }
     }
 
     // Sync keyframe flags (if stss is absent, every sample is a sync point).

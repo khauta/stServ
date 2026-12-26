@@ -242,6 +242,10 @@ Systematic `GF(2^8)` Reed-Solomon (primitive poly `0x11D`, Vandermonde × `V_top
 | `GET /v1/channels` | List channels & summary stats | — | `ChannelInfo[]` |
 | `POST /v1/channels` | Create or retrieve channel | `{"channel_id":"..."}` | `201 {"channel_id":"..."}` |
 | `GET /v1/channels/{id}/telemetry` | Engine, live ingest, playout & origin fetch telemetry | — | `ChannelTelemetryResp` |
+| `PUT /v1/channels/{id}/hls/init` | Set live codec configuration; enables HLS | CMAF init segment (max. one video + one audio track) | `204`; `409` if it changes after media started |
+| `GET /v1/channels/{id}/hls/master.m3u8` | Live LL-HLS entry point | — | Multivariant playlist |
+| `GET /v1/channels/{id}/hls/{video\|audio}/playlist.m3u8` | LL-HLS media playlist | `?_HLS_msn=&_HLS_part=` blocks until available | Playlist; `503` after 12 s without media |
+| `GET /v1/assets/{id}/cmaf/manifest.mpd` | MPEG-DASH manifest for an uploaded asset | — | Static MPD |
 | `POST /v1/channels/{id}/ingest` | Push CRC-32C-framed `"MOQ1"` live stream | Raw binary body | `LiveIngestStats` (`400` on bad CRC/truncation) |
 | `PUT /v1/channels/{id}/epg` | Set scheduled linear EPG playlist | `EpgEntry[]` | `PlayoutStatus` |
 | `GET /v1/channels/{id}/epg` | Read current EPG schedule & cursor | — | `PlayoutStatus` |
