@@ -312,6 +312,56 @@ async fn sha256_file_streaming(path: &Path) -> Result<(String, u64)> {
     Ok((hex::encode(hasher.finalize()), total))
 }
 
+/// Returns `(first_real_video_stream_index, first_audio_stream_index)`.
+/// Ignores embedded cover art (`disposition.attached_pic == 1`) so MP3/FLAC/M4A
+/// files with album artwork normalize cleanly as audio-only MP4s.
+async fn probe_media_streams(path: &Path) -> Result<(Option<u64>, Option<u64>)> {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=index,codec_type:stream_disposition=attached_pic",
+            "-of",
+            "json",
+        ])
+        .arg(path)
+        .output()
+        .await
+        .context("failed to execute ffprobe to inspect uploaded streams")?;
+    if !out.status.success() {
+        bail!(
+            "ffprobe failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let json: serde_json::Value =
+        serde_json::from_slice(&out.stdout).context("invalid ffprobe JSON output")?;
+    let streams = json
+        .get("streams")
+        .and_then(|v| v.as_array())
+        .context("ffprobe output missing streams array")?;
+
+    let mut video_idx = None;
+    let mut audio_idx = None;
+    for s in streams {
+        let Some(idx) = s.get("index").and_then(|v| v.as_u64()) else {
+            continue;
+        };
+        let codec_type = s.get("codec_type").and_then(|v| v.as_str()).unwrap_or("");
+        let attached_pic = s
+            .pointer("/disposition/attached_pic")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        if codec_type == "video" && attached_pic == 0 && video_idx.is_none() {
+            video_idx = Some(idx);
+        } else if codec_type == "audio" && audio_idx.is_none() {
+            audio_idx = Some(idx);
+        }
+    }
+    Ok((video_idx, audio_idx))
+}
+
 async fn process_upload(
     storage_dir: &Path,
     mut job: UploadJob,
@@ -320,17 +370,25 @@ async fn process_upload(
     let final_path = storage_dir.join(format!("{}.mp4", job.asset_id));
     let index_path = storage_dir.join(format!("{}.gop.json", job.asset_id));
 
+    let mut normalized_loudness = false;
     let (sha256_hex, size_bytes) = if job.normalize_with_ffmpeg {
+        let (video_idx, audio_idx) = probe_media_streams(job.temp_file.path()).await?;
+        if video_idx.is_none() && audio_idx.is_none() {
+            bail!("uploaded media contains no video or audio streams");
+        }
         let mut final_guard = TempFileGuard::new(final_path.clone());
-        let out = Command::new("ffmpeg")
-            .args([
-                "-y",
-                "-loglevel",
-                "error",
-                "-i",
-                job.temp_file.path().to_str().unwrap(),
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(["-y", "-loglevel", "error", "-i"])
+            .arg(job.temp_file.path());
+
+        if let Some(vi) = video_idx {
+            cmd.args([
+                "-map",
+                &format!("0:{vi}"),
                 "-c:v",
                 "libx264",
+                "-pix_fmt",
+                "yuv420p",
                 "-preset",
                 "ultrafast",
                 "-g",
@@ -339,14 +397,28 @@ async fn process_upload(
                 "15",
                 "-sc_threshold",
                 "0",
+            ]);
+        } else {
+            cmd.arg("-vn");
+        }
+
+        if let Some(ai) = audio_idx {
+            cmd.args([
+                "-map",
+                &format!("0:{ai}"),
                 "-c:a",
                 "aac",
                 "-af",
                 "loudnorm=I=-16:TP=-1.5:LRA=11",
-                "-movflags",
-                "+faststart",
-                final_guard.path().to_str().unwrap(),
-            ])
+            ]);
+            normalized_loudness = true;
+        } else {
+            cmd.arg("-an");
+        }
+
+        cmd.args(["-movflags", "+faststart"]).arg(final_guard.path());
+
+        let out = cmd
             .output()
             .await
             .context("failed to execute ffmpeg for upload normalization")?;
@@ -385,7 +457,7 @@ async fn process_upload(
         size_bytes,
         file_url,
         index_path: index_path.display().to_string(),
-        normalized_loudness: job.normalize_with_ffmpeg,
+        normalized_loudness,
         status: UploadStatus::Ready,
         index_summary: Some(summary),
     })

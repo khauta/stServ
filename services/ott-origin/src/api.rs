@@ -116,6 +116,7 @@ pub fn build_router(state: OriginState) -> Router {
         .route("/v1/assets", get(list_assets))
         .route("/v1/assets/{id}/cmaf/init.mp4", get(cmaf_init))
         .route("/v1/assets/{id}/cmaf/seg/{gop_id}", get(cmaf_segment))
+        .route("/v1/assets/{id}/cmaf/master.m3u8", get(cmaf_master))
         .route("/v1/assets/{id}/cmaf/playlist.m3u8", get(cmaf_playlist))
         .with_state(state)
 }
@@ -335,7 +336,7 @@ async fn list_assets(State(state): State<OriginState>) -> Response {
 async fn resolve_ready_asset(
     state: &OriginState,
     asset_id: &str,
-) -> Result<(String, std::sync::Arc<crate::mp4::Mp4MediaIndex>), Response> {
+) -> Result<(String, u64, std::sync::Arc<crate::mp4::Mp4MediaIndex>), Response> {
     let Some(rec) = state.uploads.get(asset_id).await else {
         return Err(err_resp(StatusCode::NOT_FOUND, "asset not found"));
     };
@@ -343,7 +344,7 @@ async fn resolve_ready_asset(
         return Err(err_resp(StatusCode::CONFLICT, "asset is not ready"));
     }
     match state.minter.index_remote_asset(&rec.file_url).await {
-        Ok((_, idx, _)) => Ok((rec.file_url, idx)),
+        Ok((total_size, idx, _)) => Ok((rec.file_url, total_size, idx)),
         Err(e) => Err(err_resp(StatusCode::BAD_GATEWAY, e)),
     }
 }
@@ -353,7 +354,7 @@ async fn cmaf_init(
     Path(id): Path<String>,
     Query(q): Query<CmafQuery>,
 ) -> Response {
-    let (_url, index) = match resolve_ready_asset(&state, &id).await {
+    let (_url, _total, index) = match resolve_ready_asset(&state, &id).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -393,6 +394,126 @@ async fn cmaf_init(
     }
 }
 
+struct GopSampleMeta {
+    file_offset: u64,
+    size: u32,
+    duration_ticks: u32,
+    cto_ticks: i32,
+    is_sync: bool,
+}
+
+fn read_exact_at_file(file: &std::fs::File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(buf, offset)
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = file.try_clone()?;
+        f.seek(SeekFrom::Start(offset))?;
+        f.read_exact(buf)
+    }
+}
+
+fn build_cmaf_segment_from_ranges(
+    local_path: &str,
+    total_size: u64,
+    seq: u32,
+    track_id: u32,
+    base_dts: u64,
+    metas: &[GopSampleMeta],
+) -> Result<Vec<u8>, (StatusCode, String)> {
+    const COALESCE_GAP: u64 = 64 * 1024;
+    let mut raw_spans: Vec<(u64, u64)> = Vec::with_capacity(metas.len());
+    let mut total_payload = 0usize;
+    for m in metas {
+        let end = m
+            .file_offset
+            .checked_add(u64::from(m.size))
+            .ok_or((StatusCode::BAD_GATEWAY, "sample offset overflow".to_string()))?;
+        if end > total_size {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                "sample range escapes asset file".to_string(),
+            ));
+        }
+        total_payload = total_payload
+            .checked_add(m.size as usize)
+            .ok_or((StatusCode::BAD_GATEWAY, "segment size overflow".to_string()))?;
+        if total_payload > cmaf::MAX_SEGMENT_BYTES {
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "GOP segment exceeds safety limit".to_string(),
+            ));
+        }
+        if m.size > 0 {
+            raw_spans.push((m.file_offset, end));
+        }
+    }
+
+    raw_spans.sort_by_key(|s| s.0);
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(raw_spans.len());
+    for (s, e) in raw_spans {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1.saturating_add(COALESCE_GAP) {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+
+    let file = std::fs::File::open(local_path)
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+    let mut windows: Vec<(u64, Vec<u8>)> = Vec::with_capacity(merged.len());
+    let mut fetched_total = 0usize;
+    for (s, e) in merged {
+        let len = (e - s) as usize;
+        fetched_total = fetched_total
+            .checked_add(len)
+            .ok_or((StatusCode::BAD_GATEWAY, "coalesced read overflow".to_string()))?;
+        if fetched_total > cmaf::MAX_SEGMENT_BYTES.saturating_mul(2) {
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "coalesced GOP read exceeds safety limit".to_string(),
+            ));
+        }
+        let mut buf = vec![0u8; len];
+        read_exact_at_file(&file, s, &mut buf)
+            .map_err(|err| (StatusCode::BAD_GATEWAY, err.to_string()))?;
+        windows.push((s, buf));
+    }
+
+    let mut samples = Vec::with_capacity(metas.len());
+    for m in metas {
+        let data: &[u8] = if m.size == 0 {
+            &[]
+        } else {
+            let end = m.file_offset + u64::from(m.size);
+            let win = windows
+                .iter()
+                .find(|(ws, wb)| m.file_offset >= *ws && end <= ws + wb.len() as u64)
+                .ok_or((
+                    StatusCode::BAD_GATEWAY,
+                    "missing fetched window for sample".to_string(),
+                ))?;
+            let rel = (m.file_offset - win.0) as usize;
+            &win.1[rel..rel + m.size as usize]
+        };
+        samples.push(CmafSample {
+            data,
+            duration_ticks: m.duration_ticks,
+            composition_time_offset: m.cto_ticks,
+            is_sync: m.is_sync,
+        });
+    }
+
+    cmaf::build_media_segment(seq, track_id, base_dts, &samples)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
 async fn cmaf_segment(
     State(state): State<OriginState>,
     Path((id, gop_param)): Path<(String, String)>,
@@ -402,19 +523,15 @@ async fn cmaf_segment(
     let Ok(gop_id) = gop_str.parse::<u64>() else {
         return err_resp(StatusCode::BAD_REQUEST, "invalid gop_id");
     };
-    let (file_url, index) = match resolve_ready_asset(&state, &id).await {
+    let (file_url, total_size, index) = match resolve_ready_asset(&state, &id).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
     let Some(gop) = index.gops.get(gop_id as usize) else {
         return err_resp(StatusCode::NOT_FOUND, "gop_id out of range");
     };
-    let Some(local_path) = file_url.strip_prefix("file://") else {
+    let Some(local_path) = file_url.strip_prefix("file://").map(str::to_string) else {
         return err_resp(StatusCode::BAD_GATEWAY, "unsupported asset backing URL");
-    };
-    let file_bytes = match tokio::fs::read(local_path).await {
-        Ok(b) => b,
-        Err(e) => return err_resp(StatusCode::BAD_GATEWAY, e),
     };
 
     let (track, start_idx, end_idx, content_type) = match q.track.as_str() {
@@ -436,32 +553,78 @@ async fn cmaf_segment(
     let Some(first) = slice.first() else {
         return err_resp(StatusCode::NOT_FOUND, "GOP contains no samples for requested track");
     };
-
-    let mut samples = Vec::with_capacity(slice.len());
-    for s in slice {
-        let Some(end) = s.file_offset.checked_add(u64::from(s.size)) else {
-            return err_resp(StatusCode::BAD_GATEWAY, "sample offset overflow");
-        };
-        let Some(data) = file_bytes.get(s.file_offset as usize..end as usize) else {
-            return err_resp(StatusCode::BAD_GATEWAY, "sample range escapes asset file");
-        };
-        samples.push(CmafSample {
-            data,
+    let base_dts = first.dts_ticks;
+    let track_id = track.track_id.max(1);
+    let metas: Vec<GopSampleMeta> = slice
+        .iter()
+        .map(|s| GopSampleMeta {
+            file_offset: s.file_offset,
+            size: s.size,
             duration_ticks: s.duration_ticks,
-            composition_time_offset: s.cto_ticks,
+            cto_ticks: s.cto_ticks,
             is_sync: s.is_sync,
-        });
-    }
+        })
+        .collect();
 
     let seq = (gop_id.saturating_add(1)).min(u64::from(u32::MAX)) as u32;
-    match cmaf::build_media_segment(seq, track.track_id.max(1), first.dts_ticks, &samples) {
-        Ok(bytes) => Response::builder()
+    // Execute each track GOP byte-range read & mux on an independent worker thread
+    // so video GOPs never stall audio GOP reads or consume full-file RAM.
+    let res = tokio::task::spawn_blocking(move || {
+        build_cmaf_segment_from_ranges(&local_path, total_size, seq, track_id, base_dts, &metas)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(bytes)) => Response::builder()
             .status(StatusCode::OK)
             .header(axum::http::header::CONTENT_TYPE, content_type)
             .body(Body::from(bytes))
             .unwrap(),
+        Ok(Err((code, msg))) => err_resp(code, msg),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
+}
+
+async fn cmaf_master(State(state): State<OriginState>, Path(id): Path<String>) -> Response {
+    let (_url, total_size, index) = match resolve_ready_asset(&state, &id).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let dur_s = (index.duration_us as f64 / 1_000_000.0).max(0.5);
+    let bandwidth_bps = ((total_size as f64 * 8.0) / dur_s).round() as u64;
+    let (video_uri, video_codec, width, height) = match index.video {
+        Some(ref v) => (
+            Some("playlist.m3u8?track=video".to_string()),
+            Some(cmaf::extract_video_codec_rfc6381(&v.stsd_body)),
+            v.width,
+            v.height,
+        ),
+        None => (None, None, 0, 0),
+    };
+    let (audio_uri, audio_codec) = match index.audio {
+        Some(ref a) => (
+            Some("playlist.m3u8?track=audio".to_string()),
+            Some(cmaf::extract_audio_codec_rfc6381(&a.stsd_body)),
+        ),
+        None => (None, None),
+    };
+    if video_uri.is_none() && audio_uri.is_none() {
+        return err_resp(StatusCode::NOT_FOUND, "asset has no playable tracks");
+    }
+    let m3u8 = cmaf::render_hls_master_playlist(&cmaf::MasterPlaylistSpec {
+        bandwidth_bps,
+        width,
+        height,
+        video_uri,
+        video_codec,
+        audio_uri,
+        audio_codec,
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
+        .body(Body::from(m3u8))
+        .unwrap()
 }
 
 async fn cmaf_playlist(
@@ -469,11 +632,17 @@ async fn cmaf_playlist(
     Path(id): Path<String>,
     Query(q): Query<CmafTrackQuery>,
 ) -> Response {
-    let (_url, index) = match resolve_ready_asset(&state, &id).await {
+    let (_url, _total, index) = match resolve_ready_asset(&state, &id).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
     let track_q = if q.track == "audio" || q.track == "a" { "audio" } else { "video" };
+    if track_q == "audio" && index.audio.is_none() {
+        return err_resp(StatusCode::NOT_FOUND, "asset has no audio track");
+    }
+    if track_q == "video" && index.video.is_none() {
+        return err_resp(StatusCode::NOT_FOUND, "asset has no video track");
+    }
     let init_uri = format!("init.mp4?tracks={track_q}");
     let segs: Vec<(String, f64)> = index
         .gops

@@ -871,3 +871,422 @@ async fn streaming_upload_cleans_temp_file_on_client_disconnect() {
     }
     assert!(cleaned, "partial .upload.part file was not cleaned up on client disconnect");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn moq_server_independent_gop_streams_audio_not_blocked_by_stalled_video() {
+    use ott_origin::{moq_server, tls};
+    use std::collections::{HashMap, HashSet};
+    use streamcore::moq::{MoqClientHello, MOQ_HEADER_BYTES, MOQ_TRAILER_BYTES};
+
+    let tmp = TempDir::new("moq_hol");
+    let state = OriginState::new_with_upload_limit(
+        tmp.path().join("storage"),
+        8 * 1024 * 1024,
+        16,
+        10 * 1024 * 1024,
+    )
+    .unwrap();
+    let ch = state.get_or_create_channel("live-moq").await.unwrap();
+
+    let (leaf_cert, leaf_key, ca_cert) = tls::generate_ephemeral_ca_and_leaf().unwrap();
+    let server_cfg = tls::build_server_config(leaf_cert, leaf_key).unwrap();
+    // Small per-stream receive window (16 KiB) ensures an unread GOP #0 video
+    // stream saturates QUIC flow control quickly.
+    let client_cfg = tls::build_pinned_client_config_with_window(ca_cert, Some(16_384)).unwrap();
+
+    let server_ep = quinn::Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let server_addr = server_ep.local_addr().unwrap();
+    let srv_state = state.clone();
+    let srv_ep = server_ep.clone();
+    tokio::spawn(async move {
+        moq_server::serve_moq_endpoint(srv_ep, srv_state, "default".to_string()).await;
+    });
+
+    let mut client_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    client_ep.set_default_client_config(client_cfg);
+    let conn = client_ep.connect(server_addr, "localhost").unwrap().await.unwrap();
+
+    let (mut ctrl_send, mut ctrl_recv) = conn.open_bi().await.unwrap();
+    ctrl_send
+        .write_all(&moq_server::encode_channel_selector("live-moq").unwrap())
+        .await
+        .unwrap();
+    let hello = moq::encode_client_hello(&MoqClientHello {
+        client_id: 1,
+        track_mask: TrackMask::ALL,
+        start_offset_us: 0,
+    })
+    .unwrap();
+    ctrl_send.write_all(&hello).await.unwrap();
+
+    // Confirm server finished subscribing via live TelemetryRequest round-trip.
+    ctrl_send
+        .write_all(&moq::encode_telemetry_request().unwrap())
+        .await
+        .unwrap();
+    let mut thdr = [0u8; MOQ_HEADER_BYTES];
+    ctrl_recv.read_exact(&mut thdr).await.unwrap();
+    let tlen = u32::from_be_bytes(thdr[40..44].try_into().unwrap()) as usize;
+    let mut tfull = vec![0u8; MOQ_HEADER_BYTES + tlen + MOQ_TRAILER_BYTES];
+    tfull[..MOQ_HEADER_BYTES].copy_from_slice(&thdr);
+    ctrl_recv.read_exact(&mut tfull[MOQ_HEADER_BYTES..]).await.unwrap();
+    let (decoded_hdr, _, _) = moq::decode_frame(&tfull).unwrap();
+    assert_eq!(decoded_hdr.msg_type, MoqMsgType::Telemetry);
+
+    // Spawn receiver that INTENTIONALLY STALLS the very first GOP #0 video stream
+    // (holds its RecvStream unread!), while reading all audio GOPs (0..4) and
+    // video GOPs (1..4) across independent unidirectional QUIC streams.
+    let rx_conn = conn.clone();
+    let rx_task = tokio::spawn(async move {
+        let mut stalled_streams: Vec<quinn::RecvStream> = Vec::new();
+        let mut audio_gops: HashMap<u64, quinn::StreamId> = HashMap::new();
+        let mut video_gops: HashMap<u64, quinn::StreamId> = HashMap::new();
+        let mut all_stream_ids: HashSet<quinn::StreamId> = HashSet::new();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(bool, u64, quinn::StreamId)>();
+        let acceptor = tokio::spawn(async move {
+            let mut stalled_once = false;
+            loop {
+                let mut uni = match rx_conn.accept_uni().await {
+                    Ok(u) => u,
+                    Err(_) => break,
+                };
+                let sid = uni.id();
+                // Peek first frame header only to decide whether this is GOP #0 video.
+                let mut hdr = [0u8; MOQ_HEADER_BYTES];
+                if uni.read_exact(&mut hdr).await.is_err() {
+                    continue;
+                }
+                let gop_id = u64::from_be_bytes(hdr[12..20].try_into().unwrap());
+                let track_mask = hdr[6];
+                let is_audio = (track_mask & TrackMask::AUDIO.bits() as u8) != 0;
+
+                if !is_audio && gop_id == 0 && !stalled_once {
+                    // Hold GOP #0 video stream unread to saturate its QUIC flow-control window!
+                    stalled_once = true;
+                    let _ = tx.send((false, 0, sid));
+                    stalled_streams.push(uni);
+                    continue;
+                }
+
+                let tx_s = tx.clone();
+                let first_hdr = hdr;
+                tokio::spawn(async move {
+                    let mut pending = Some(first_hdr);
+                    loop {
+                        let h = match pending.take() {
+                            Some(x) => x,
+                            None => match uni.read_exact(&mut [0u8; MOQ_HEADER_BYTES]).await {
+                                _ => break,
+                            },
+                        };
+                        let plen = u32::from_be_bytes(h[40..44].try_into().unwrap()) as usize;
+                        let mut full = vec![0u8; MOQ_HEADER_BYTES + plen + MOQ_TRAILER_BYTES];
+                        full[..MOQ_HEADER_BYTES].copy_from_slice(&h);
+                        if uni.read_exact(&mut full[MOQ_HEADER_BYTES..]).await.is_err() {
+                            break;
+                        }
+                        let (mh, _, _) = moq::decode_frame(&full).expect("valid MOQ1 CRC-32C");
+                        let _ = tx_s.send((mh.is_audio(), mh.gop_id, sid));
+                        break;
+                    }
+                });
+            }
+            drop(stalled_streams);
+        });
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+        while tokio::time::Instant::now() < deadline {
+            if audio_gops.len() == 4 && video_gops.len() == 4 {
+                break;
+            }
+            if let Ok(Some((is_audio, gop_id, sid))) =
+                tokio::time::timeout_at(deadline, rx.recv()).await
+            {
+                all_stream_ids.insert(sid);
+                if is_audio {
+                    audio_gops.insert(gop_id, sid);
+                } else {
+                    video_gops.insert(gop_id, sid);
+                }
+            }
+        }
+        acceptor.abort();
+        (audio_gops, video_gops, all_stream_ids)
+    });
+
+    // Publish 4 GOPs: GOP #0 has a large 64 KiB video frame (4x client's 16 KiB window!).
+    for g in 0..4u64 {
+        let base_pts = (g as i64) * 1_000_000;
+        let v_size = if g == 0 { 65_536 } else { 4_096 };
+        let v_payload = vec![(0x50 + g) as u8; v_size];
+        let a_payload = vec![(0xA0 + g) as u8; 256];
+        ch.engine
+            .publish_chunk(streamcore::ChunkDesc::video_i(base_pts, 500_000), &v_payload)
+            .unwrap();
+        ch.engine
+            .publish_chunk(streamcore::ChunkDesc::audio(base_pts, 500_000), &a_payload)
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let (audio_gops, video_gops, all_stream_ids) = rx_task.await.unwrap();
+    conn.close(0u32.into(), b"done");
+    server_ep.close(0u32.into(), b"done");
+    client_ep.wait_idle().await;
+
+    // All 4 audio GOPs MUST arrive despite stalled GOP #0 video stream!
+    assert_eq!(audio_gops.len(), 4, "audio blocked by stalled video: {audio_gops:?}");
+    // Video GOPs 0 (stalled header seen), 1, 2, 3 MUST all arrive on distinct StreamIds!
+    assert_eq!(video_gops.len(), 4, "subsequent video GOPs blocked: {video_gops:?}");
+    assert_eq!(
+        all_stream_ids.len(),
+        8,
+        "expected 8 distinct unidirectional QUIC streams (4 audio + 4 video), got {}",
+        all_stream_ids.len()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_mp3_with_cover_art_normalizes_and_serves_cmaf_audio() {
+    let tmp = TempDir::new("mp3_cover_art");
+    let cover_png = tmp.path().join("cover.png");
+    let mp3_path = tmp.path().join("song_with_art.mp3");
+
+    let mk_cover = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=300x300:d=1",
+            "-frames:v:0",
+            "1",
+        ])
+        .arg(&cover_png)
+        .output()
+        .unwrap();
+    assert!(mk_cover.status.success());
+
+    let mk_mp3 = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2:sample_rate=44100",
+            "-i",
+        ])
+        .arg(&cover_png)
+        .args([
+            "-map",
+            "0:a",
+            "-map",
+            "1:v",
+            "-c:a",
+            "libmp3lame",
+            "-c:v",
+            "mjpeg",
+            "-id3v2_version",
+            "3",
+            "-disposition:v:0",
+            "attached_pic",
+        ])
+        .arg(&mp3_path)
+        .output()
+        .unwrap();
+    assert!(mk_mp3.status.success());
+
+    let state = OriginState::new(tmp.path().join("storage"), 4 * 1024 * 1024, 8).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(state)).await;
+    });
+
+    let mp3_bytes = std::fs::read(&mp3_path).unwrap();
+    let (st_up, up_body) = http_call(
+        addr,
+        Method::POST,
+        "/v1/uploads?filename=song_with_art.mp3&normalize=true",
+        Some("audio/mpeg"),
+        Bytes::from(mp3_bytes),
+    )
+    .await;
+    assert_eq!(st_up, StatusCode::ACCEPTED);
+    let asset_id = serde_json::from_slice::<serde_json::Value>(&up_body).unwrap()["asset_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut ready_json = None;
+    for _ in 0..100 {
+        let (_, b) = http_call(
+            addr,
+            Method::GET,
+            &format!("/v1/uploads/{asset_id}"),
+            None,
+            Bytes::new(),
+        )
+        .await;
+        let cur: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        if cur["status"] == "Ready" {
+            ready_json = Some(cur);
+            break;
+        }
+        assert!(
+            !cur["status"].is_object(),
+            "MP3 with cover art failed normalization: {cur}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let rec = ready_json.expect("MP3 normalization timed out");
+    assert_eq!(rec["normalized_loudness"], true);
+    assert!(rec["index_summary"]["video_codec"].is_null());
+    assert_eq!(rec["index_summary"]["audio_codec"], "mp4a");
+    let gop_count = rec["index_summary"]["gop_count"].as_u64().unwrap();
+    assert!(gop_count >= 1);
+
+    // Requesting a video playlist for an audio-only asset must return 404.
+    let (st_vpl, _) = http_call(
+        addr,
+        Method::GET,
+        &format!("/v1/assets/{asset_id}/cmaf/playlist.m3u8?track=video"),
+        None,
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st_vpl, StatusCode::NOT_FOUND);
+
+    // Audio CMAF playlist + init + segments must decode cleanly with ffmpeg.
+    let (st_apl, apl_bytes) = http_call(
+        addr,
+        Method::GET,
+        &format!("/v1/assets/{asset_id}/cmaf/playlist.m3u8?track=audio"),
+        None,
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st_apl, StatusCode::OK);
+    let playlist = String::from_utf8(apl_bytes.to_vec()).unwrap();
+    assert!(playlist.contains("#EXT-X-MAP:URI=\"init.mp4?tracks=audio\""));
+
+    let (st_ai, a_init) = http_call(
+        addr,
+        Method::GET,
+        &format!("/v1/assets/{asset_id}/cmaf/init.mp4?tracks=audio"),
+        None,
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st_ai, StatusCode::OK);
+    let mut a_fmp4 = a_init.to_vec();
+    for g in 0..gop_count {
+        let (st_s, seg) = http_call(
+            addr,
+            Method::GET,
+            &format!("/v1/assets/{asset_id}/cmaf/seg/{g}.m4s?track=audio"),
+            None,
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(st_s, StatusCode::OK);
+        a_fmp4.extend_from_slice(&seg);
+    }
+    let out_path = tmp.path().join("mp3_cmaf.mp4");
+    std::fs::write(&out_path, &a_fmp4).unwrap();
+    let dec = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(&out_path)
+        .args(["-f", "null", "-"])
+        .output()
+        .unwrap();
+    assert!(
+        dec.status.success() && dec.stderr.is_empty(),
+        "ffmpeg audio CMAF decode failed: {}",
+        String::from_utf8_lossy(&dec.stderr)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cmaf_master_playlist_syncs_independent_video_and_audio_tracks() {
+    let tmp = TempDir::new("cmaf_master");
+    let src_mp4 = tmp.path().join("av_src.mp4");
+    generate_real_mp4(&src_mp4, true, 3, 440);
+
+    let state = OriginState::new(tmp.path().join("storage"), 4 * 1024 * 1024, 8).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(state)).await;
+    });
+
+    let (st_up, up_body) = http_call(
+        addr,
+        Method::POST,
+        "/v1/uploads?filename=av_src.mp4&normalize=false",
+        Some("video/mp4"),
+        Bytes::from(std::fs::read(&src_mp4).unwrap()),
+    )
+    .await;
+    assert_eq!(st_up, StatusCode::ACCEPTED);
+    let asset_id = serde_json::from_slice::<serde_json::Value>(&up_body).unwrap()["asset_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut ready = false;
+    for _ in 0..50 {
+        let (_, b) = http_call(
+            addr,
+            Method::GET,
+            &format!("/v1/uploads/{asset_id}"),
+            None,
+            Bytes::new(),
+        )
+        .await;
+        if serde_json::from_slice::<serde_json::Value>(&b).unwrap()["status"] == "Ready" {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(ready);
+
+    // Master playlist MUST link BOTH independent video and audio CMAF playlists.
+    let (st_m, m_bytes) = http_call(
+        addr,
+        Method::GET,
+        &format!("/v1/assets/{asset_id}/cmaf/master.m3u8"),
+        None,
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st_m, StatusCode::OK);
+    let master = String::from_utf8(m_bytes.to_vec()).unwrap();
+    assert!(master.contains("#EXT-X-VERSION:7"), "{master}");
+    assert!(
+        master.contains("#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"Audio\",DEFAULT=YES,AUTOSELECT=YES,URI=\"playlist.m3u8?track=audio\""),
+        "{master}"
+    );
+    assert!(master.contains("RESOLUTION=320x240"), "{master}");
+    assert!(master.contains("CODECS=\"avc1."), "{master}");
+    assert!(master.contains(",mp4a.40.2\",AUDIO=\"audio\""), "{master}");
+    assert!(master.contains("\nplaylist.m3u8?track=video\n"), "{master}");
+
+    // Fetch GOP 0 video & audio concurrently on independent tasks (verifies byte-range reads).
+    let v_uri = format!("/v1/assets/{asset_id}/cmaf/seg/0.m4s?track=video");
+    let a_uri = format!("/v1/assets/{asset_id}/cmaf/seg/0.m4s?track=audio");
+    let (v_res, a_res) = tokio::join!(
+        http_call(addr, Method::GET, &v_uri, None, Bytes::new()),
+        http_call(addr, Method::GET, &a_uri, None, Bytes::new()),
+    );
+    assert_eq!(v_res.0, StatusCode::OK);
+    assert_eq!(a_res.0, StatusCode::OK);
+    assert!(ott_origin::cmaf::parse_media_segment(&v_res.1).is_ok());
+    assert!(ott_origin::cmaf::parse_media_segment(&a_res.1).is_ok());
+}
