@@ -69,6 +69,49 @@ void FanoutRouter::destroy() noexcept {
     video_cap_ = 0;
 }
 
+void FanoutRouter::count_video_drop(ClientSlot& slot, FrameType type) noexcept {
+    if (type == FrameType::VideoB) {
+        ++slot.dropped_b_frames;
+    } else if (type == FrameType::VideoP) {
+        ++slot.dropped_p_frames;
+    } else {
+        ++slot.dropped_video_other;
+    }
+    total_dropped_video_.fetch_add(1, std::memory_order_relaxed);
+}
+
+void FanoutRouter::drop_oldest_video_locked(ClientSlot& slot) noexcept {
+    const ChunkRef evicted = slot.video_q.pop_front();
+    count_video_drop(slot, evicted.frame_type());
+}
+
+/* Drop from the front up to, not including, the next keyframe. */
+void FanoutRouter::drop_oldest_video_gop_locked(ClientSlot& slot) noexcept {
+    do {
+        drop_oldest_video_locked(slot);
+    } while (!slot.video_q.empty() && slot.video_q.front().frame_type() != FrameType::VideoI);
+}
+
+size_t FanoutRouter::release_gops_through(uint64_t gop_id) noexcept {
+    size_t released = 0;
+    for (uint32_t i = 0; i < max_clients_; ++i) {
+        std::lock_guard<std::mutex> lock(clients_[i].mu);
+        ClientSlot& slot = clients_[i];
+        // Queues are in publish order, so the refs to release are at the front.
+        while (!slot.audio_q.empty() && slot.audio_q.front().gop_id() <= gop_id) {
+            (void)slot.audio_q.pop_front();
+            ++slot.dropped_audio_frames;
+            total_dropped_audio_.fetch_add(1, std::memory_order_relaxed);
+            ++released;
+        }
+        while (!slot.video_q.empty() && slot.video_q.front().gop_id() <= gop_id) {
+            drop_oldest_video_locked(slot);
+            ++released;
+        }
+    }
+    return released;
+}
+
 void FanoutRouter::push_to_client_locked(ClientSlot& slot, const ChunkRef& ref) noexcept {
     const uint32_t chunk_mask = ref.track_mask();
     if ((chunk_mask & slot.track_mask) == 0u) {
@@ -90,29 +133,29 @@ void FanoutRouter::push_to_client_locked(ClientSlot& slot, const ChunkRef& ref) 
         return;
     }
 
-    // Video lane: progressive shedding (B -> P -> oldest video)
-    // releases stale ChunkRefs promptly so slow clients cannot pin the arena.
+    const FrameType type = ref.frame_type();
+    if (type == FrameType::VideoI) {
+        slot.await_keyframe = false;
+    } else if (slot.await_keyframe) {
+        count_video_drop(slot, type);
+        return;
+    }
+
+    // Video lane: shed B-frames, then whole GOPs, so what remains always decodes.
     if (slot.video_q.full()) {
-        if (ref.frame_type() == FrameType::VideoB) {
-            ++slot.dropped_b_frames;
-            total_dropped_video_.fetch_add(1, std::memory_order_relaxed);
+        if (type == FrameType::VideoB) {
+            count_video_drop(slot, type);
             return;
         }
         if (slot.video_q.evict_first_of_type(FrameType::VideoB)) {
-            ++slot.dropped_b_frames;
-            total_dropped_video_.fetch_add(1, std::memory_order_relaxed);
-        } else if (slot.video_q.evict_first_of_type(FrameType::VideoP)) {
-            ++slot.dropped_p_frames;
-            total_dropped_video_.fetch_add(1, std::memory_order_relaxed);
-        } else if (ref.frame_type() == FrameType::VideoP) {
-            ++slot.dropped_p_frames;
-            total_dropped_video_.fetch_add(1, std::memory_order_relaxed);
-            return;
+            count_video_drop(slot, FrameType::VideoB);
+        } else if (type == FrameType::VideoI || slot.video_q.has_later_keyframe()) {
+            drop_oldest_video_gop_locked(slot);
         } else {
-            ChunkRef evicted = slot.video_q.pop_front();
-            ++slot.dropped_video_other;
-            total_dropped_video_.fetch_add(1, std::memory_order_relaxed);
-            (void)evicted;
+            // Only this GOP is queued: keep its decodable start, skip the rest.
+            count_video_drop(slot, type);
+            slot.await_keyframe = true;
+            return;
         }
     }
 
@@ -167,6 +210,8 @@ void FanoutRouter::seed_history_locked(ClientSlot& slot,
                 return;
             }
             push_to_client_locked(slot, ref);
+            slot.seeded = true;
+            slot.last_seeded_chunk = ref.chunk_index();
             pushed_any = true;
         }
         if (!pushed_any && gid == end_gid) {
@@ -196,6 +241,8 @@ ErrorCode FanoutRouter::subscribe(uint32_t track_mask,
         clients_[i].track_mask = track_mask & kTrackAll;
         clients_[i].audio_q.clear();
         clients_[i].video_q.clear();
+        clients_[i].await_keyframe = false;
+        clients_[i].seeded = false;
         clients_[i].delivered_chunks = 0;
         clients_[i].delivered_bytes = 0;
         clients_[i].dropped_b_frames = 0;
@@ -260,6 +307,13 @@ size_t FanoutRouter::publish(const ChunkRef& ref) noexcept {
         }
         if ((ref.track_mask() & clients_[i].track_mask) == 0u) {
             continue;
+        }
+        // A chunk appended while this client was being seeded is already queued.
+        if (clients_[i].seeded) {
+            if (ref.chunk_index() <= clients_[i].last_seeded_chunk) {
+                continue;
+            }
+            clients_[i].seeded = false;
         }
         push_to_client_locked(clients_[i], ref);
         ++delivered;

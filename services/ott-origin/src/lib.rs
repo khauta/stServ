@@ -8,5 +8,7 @@ pub mod manifest;
 pub mod moq_server;
 pub mod mp4;
 pub mod playout;
+pub mod server;
+pub mod source_policy;
 pub mod tls;
 pub mod upload;

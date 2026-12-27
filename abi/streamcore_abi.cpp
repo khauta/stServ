@@ -560,6 +560,17 @@ int sc_engine_publish_chunk(sc_engine_t* eng,
 
         ChunkRef ref;
         ErrorCode rc = eng->impl.ingest_chunk(cdesc, data, len, &ref);
+        // The oldest GOP may be pinned only by refs queued for clients that stopped
+        // reading. Take those back rather than fail ingest for every other client.
+        if (rc == ErrorCode::ArenaPinned) {
+            const uint64_t latest = eng->impl.arena().latest_gop_id();
+            for (uint64_t gid = eng->impl.arena().oldest_gop_id();
+                 rc == ErrorCode::ArenaPinned && gid <= latest; ++gid) {
+                if (eng->router.release_gops_through(gid) != 0u) {
+                    rc = eng->impl.ingest_chunk(cdesc, data, len, &ref);
+                }
+            }
+        }
         if (rc != ErrorCode::Ok) {
             if (out_view != nullptr) {
                 std::memset(out_view, 0, sizeof(*out_view));

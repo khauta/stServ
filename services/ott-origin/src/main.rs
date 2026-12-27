@@ -1,11 +1,12 @@
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 use ott_origin::api::build_router;
-use ott_origin::channel_hub::OriginState;
-use ott_origin::{moq_server, tls};
+use ott_origin::channel_hub::{OriginConfig, OriginState, DEFAULT_MAX_CHANNELS};
+use ott_origin::server::{self, ServerLimits};
+use ott_origin::{moq_server, tls, upload};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use tracing::info;
+use tracing::{info, warn};
 
 #[derive(Parser)]
 #[command(name = "ott-origin", about = "StreamCore Cloud OTT Origin & JIT Chunk Minter")]
@@ -34,8 +35,19 @@ enum Cmd {
         cache_mib: usize,
         #[arg(long, default_value_t = 64)]
         max_clients: u32,
+        /// Each channel can use up to --cache-mib of memory.
+        #[arg(long, default_value_t = DEFAULT_MAX_CHANNELS)]
+        max_channels: usize,
+        #[arg(long, default_value_t = ServerLimits::default().max_connections)]
+        max_connections: usize,
+        /// Let mint and EPG URLs use http:// origins on private or loopback addresses.
+        #[arg(long)]
+        allow_private_origins: bool,
     },
 }
+
+/// Read from the environment, because arguments are visible to every local user.
+const API_TOKEN_ENV: &str = "SC_API_TOKEN";
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -56,8 +68,26 @@ async fn main() -> Result<()> {
             storage_dir,
             cache_mib,
             max_clients,
+            max_channels,
+            max_connections,
+            allow_private_origins,
         } => {
-            let state = OriginState::new(storage_dir, cache_mib * 1024 * 1024, max_clients)?;
+            let api_token = std::env::var(API_TOKEN_ENV).ok().filter(|t| !t.is_empty());
+            if api_token.is_none() && !bind.ip().is_loopback() {
+                warn!(
+                    "{bind} is reachable from other machines and {API_TOKEN_ENV} is not set: \
+                     anyone who can connect may upload, delete and control channels"
+                );
+            }
+            let state = OriginState::with_config(OriginConfig {
+                storage_dir,
+                cache_bytes: cache_mib.saturating_mul(1024 * 1024),
+                max_clients,
+                max_upload_bytes: upload::max_upload_bytes_from_env()?,
+                max_channels,
+                allow_private_origins,
+                api_token,
+            })?;
 
             let moq_ep = if let Some(addr) = moq_bind {
                 let (cert, key) = match (moq_cert_der, moq_key_der) {
@@ -85,11 +115,11 @@ async fn main() -> Result<()> {
             let app = build_router(state);
             let listener = tokio::net::TcpListener::bind(bind).await?;
             info!("StreamCore ott-origin HTTP listening on http://{}", listener.local_addr()?);
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async {
-                    let _ = tokio::signal::ctrl_c().await;
-                })
-                .await?;
+            let limits = ServerLimits {
+                max_connections: max_connections.max(1),
+                ..Default::default()
+            };
+            server::serve(listener, app, limits, server::shutdown_signal()).await;
             if let Some(ep) = moq_ep {
                 ep.close(0u32.into(), b"shutdown");
             }

@@ -93,11 +93,29 @@ curl -fsS -X POST http://127.0.0.1:8080/v1/channels \
 curl -fsS http://127.0.0.1:8080/v1/channels/news-hd/telemetry | python3 -m json.tool
 ```
 
+### Exposing the server
+
+```bash
+# Management routes (upload, delete, mint, ingest, EPG) then need this token
+export SC_API_TOKEN="$(openssl rand -hex 32)"
+./target/release/ott-origin serve --bind 0.0.0.0:8080 --storage-dir /var/lib/streamcore/origin
+
+curl -fsS -H "Authorization: Bearer $SC_API_TOKEN" http://127.0.0.1:8080/v1/channels
+```
+
+- Set a token whenever the server is reachable from other machines. It logs a warning if you do not.
+- There is no built-in TLS for HTTP or per-IP rate limit: put a reverse proxy in front, or the token travels in clear text.
+- Use a persistent `--storage-dir`; the default is under `/tmp`.
+- `--cache-mib` applies per channel, so worst-case memory is about `--cache-mib` × `--max-channels` (default 64).
+- `SIGTERM` or Ctrl-C stops accepting connections and closes remaining viewers after 8 seconds.
+
 ---
 
 ## Recipe 4 — Remote HTTP Range / S3-Compatible JIT Chunk Minting
 
 `ott-origin` connects to any HTTP/1.1 origin supporting `HEAD` (`Content-Length`) and `GET Range: bytes=start-end` (`206 Partial Content`).
+
+> **Private origins are refused by default**, so that API clients cannot use the server to reach internal services. The examples below, and any sidecar on `127.0.0.1`, need `ott-origin serve --allow-private-origins`. Link-local addresses (cloud metadata) are always refused.
 
 ### 4A. Minimal Byte-Range Origin (Local Test or nginx)
 For quick local testing with a real `ffmpeg`-generated MP4:

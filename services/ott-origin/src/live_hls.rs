@@ -92,6 +92,9 @@ struct Track {
     evicted_discontinuities: u64,
     stored_bytes: usize,
     peak_bps: u64,
+    /// Playlist text for one `Inner::version`. All players waiting on the same part
+    /// wake together and ask for the same text.
+    rendered: Option<(u64, Bytes)>,
 }
 
 impl Track {
@@ -114,6 +117,7 @@ impl Track {
             evicted_discontinuities: 0,
             stored_bytes: 0,
             peak_bps: 0,
+            rendered: None,
         })
     }
 
@@ -316,6 +320,7 @@ struct Inner {
     audio: Option<Track>,
     seen_keyframe: bool,
     rejected_frames: u64,
+    version: u64,
 }
 
 impl Inner {
@@ -379,6 +384,7 @@ impl LiveHls {
         if cur.seen_keyframe || [&cur.video, &cur.audio].into_iter().flatten().any(|t| t.next_dts.is_some()) {
             return Err(LiveHlsError::InitConflict);
         }
+        new.version = cur.version + 1;
         *cur = new;
         Ok(())
     }
@@ -405,7 +411,8 @@ impl LiveHls {
         if !track.push(keyframe, pts_us, duration_us, payload) {
             inner.rejected_frames += 1;
         } else if track.last_part() != before {
-            self.version.send_modify(|v| *v = v.wrapping_add(1));
+            inner.version += 1;
+            self.version.send_replace(inner.version);
         }
     }
 
@@ -416,7 +423,8 @@ impl LiveHls {
         for track in [&mut inner.video, &mut inner.audio].into_iter().flatten() {
             track.flush_part();
         }
-        self.version.send_modify(|v| *v = v.wrapping_add(1));
+        inner.version += 1;
+        self.version.send_replace(inner.version);
     }
 
     /// Frames that could not be packaged: empty, oversized, or with a duration of
@@ -460,7 +468,7 @@ impl LiveHls {
         &self,
         kind: CmafTrackKind,
         at: Option<(u64, Option<usize>)>,
-    ) -> Result<String, LiveHlsError> {
+    ) -> Result<Bytes, LiveHlsError> {
         self.wait_until(|inner| {
             let track = inner.track(kind)?;
             if let Some((msn, part)) = at {
@@ -479,7 +487,21 @@ impl LiveHls {
                 CmafTrackKind::Video => inner.audio.as_ref().map(|t| ("audio", t)),
                 CmafTrackKind::Audio => inner.video.as_ref().map(|t| ("video", t)),
             };
-            Ok(Some(track.playlist(other)))
+            if let Some((version, text)) = &track.rendered {
+                if *version == inner.version {
+                    return Ok(Some(text.clone()));
+                }
+            }
+            let text = Bytes::from(track.playlist(other));
+            let version = inner.version;
+            let slot = match kind {
+                CmafTrackKind::Video => &mut inner.video,
+                CmafTrackKind::Audio => &mut inner.audio,
+            };
+            if let Some(track) = slot {
+                track.rendered = Some((version, text.clone()));
+            }
+            Ok(Some(text))
         })
         .await
     }
@@ -525,13 +547,13 @@ impl LiveHls {
 
     async fn wait_until<T>(
         &self,
-        check: impl Fn(&Inner) -> Result<Option<T>, LiveHlsError>,
+        mut check: impl FnMut(&mut Inner) -> Result<Option<T>, LiveHlsError>,
     ) -> Result<T, LiveHlsError> {
         // Subscribe before the first check so an update in between is not missed.
         let mut rx = self.version.subscribe();
         let wait = async {
             loop {
-                if let Some(v) = check(&self.lock())? {
+                if let Some(v) = check(&mut self.lock())? {
                     return Ok(v);
                 }
                 if rx.changed().await.is_err() {
@@ -697,7 +719,8 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(!list.is_finished() && !part.is_finished());
         push(&hls, 60, 15..20);
-        assert!(list.await.unwrap().unwrap().contains("part/0.1.m4s\""));
+        let text = list.await.unwrap().unwrap();
+        assert!(std::str::from_utf8(&text).unwrap().contains("part/0.1.m4s\""));
         assert!(!part.await.unwrap().unwrap().is_empty());
     }
 

@@ -44,8 +44,11 @@ struct RouterStats {
  * - Per-client mutexes isolate every subscriber: a stalled slow client never
  *   blocks the producer, healthy clients, or the RT audio thread.
  * - Dual-lane egress always drains Audio before Video.
- * - When a slow client's Video queue fills, it sheds B-frames first, then
- *   P-frames, then oldest video ChunkRefs (immediately releasing arena pins!).
+ * - When a slow client's Video queue fills, it sheds B-frames first, then whole
+ *   GOPs. A P-frame is never dropped alone: everything after it would decode to
+ *   garbage, so delivery resumes at a keyframe instead.
+ * - `release_gops_through()` lets the producer reclaim arena space held only by
+ *   queued refs, so a stalled client cannot stop ingest for everyone else.
  * - Zero heap allocations after init(); -fno-exceptions/-fno-rtti compatible.
  */
 class FanoutRouter {
@@ -80,6 +83,11 @@ public:
      * Returns number of clients that accepted the handle (or shed-replaced). */
     size_t publish(const ChunkRef& ref) noexcept;
 
+    /* Drop every queued ref to GOPs with id <= `gop_id`, across all clients. Used
+     * when those refs are all that keeps the arena from evicting. Returns the
+     * number of refs dropped. */
+    size_t release_gops_through(uint64_t gop_id) noexcept;
+
     /* Pop the next highest-priority ChunkRef for `client_id` (Audio before Video).
      * Returns ErrorCode::WouldBlock when both lanes are empty. */
     ErrorCode try_pop_next(uint32_t client_id, ChunkRef* out_ref) noexcept;
@@ -99,6 +107,8 @@ private:
         [[nodiscard]] uint32_t slot_index(uint32_t logical_pos) const noexcept {
             return (head + logical_pos) % cap;
         }
+
+        [[nodiscard]] const ChunkRef& front() const noexcept { return slots[head]; }
 
         void push_back(const ChunkRef& ref) noexcept {
             slots[slot_index(count)] = ref;
@@ -130,6 +140,16 @@ private:
             return false;
         }
 
+        /* True if a second GOP is queued behind the oldest one. */
+        [[nodiscard]] bool has_later_keyframe() const noexcept {
+            for (uint32_t i = 1; i < count; ++i) {
+                if (slots[slot_index(i)].frame_type() == FrameType::VideoI) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         void clear() noexcept {
             for (uint32_t i = 0; i < count; ++i) {
                 slots[slot_index(i)].reset();
@@ -145,6 +165,9 @@ private:
         uint32_t track_mask = kTrackNone;
         RefQueue audio_q{};
         RefQueue video_q{};
+        bool await_keyframe = false; // Video dropped mid-GOP; skip to the next I-frame.
+        bool seeded = false;
+        uint64_t last_seeded_chunk = 0; // Already queued from history; skip on publish.
         uint64_t delivered_chunks = 0;
         uint64_t delivered_bytes = 0;
         uint64_t dropped_b_frames = 0;
@@ -153,6 +176,9 @@ private:
         uint64_t dropped_audio_frames = 0;
     };
 
+    void count_video_drop(ClientSlot& slot, FrameType type) noexcept;
+    void drop_oldest_video_locked(ClientSlot& slot) noexcept;
+    void drop_oldest_video_gop_locked(ClientSlot& slot) noexcept;
     void push_to_client_locked(ClientSlot& slot, const ChunkRef& ref) noexcept;
     void seed_history_locked(ClientSlot& slot,
                              const GopRingArena& arena,

@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <initializer_list>
 
 int main() {
     using namespace streamcore;
@@ -156,6 +157,14 @@ int main() {
     assert(a.state == FsmState::Recovering);
     assert(!a.awaiting_idr);
     assert(std::fabs(a.effective_rate - 1.05f) < 1e-4f);
+
+    // 6b. Rates arrive from the network: NaN and infinity must not reach the resampler.
+    for (const float bad : { std::nanf(""), INFINITY, -INFINITY }) {
+        a = fsm.on_set_rate(bad, 300000);
+        assert(std::isfinite(a.effective_rate) && std::isfinite(a.resample_ratio));
+        assert(std::isfinite(fsm.telemetry().requested_rate));
+    }
+    (void)fsm.on_set_rate(1.0f, 300000);
 
     // 7. Seek transitions active state to PREBUFFERING.
     assert(fsm.on_seek_pts(5000000, 350000).state == FsmState::Prebuffering);

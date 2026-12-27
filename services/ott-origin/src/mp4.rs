@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub const MAX_MOOV_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_BOXES: usize = 65_536;
 pub const MAX_STSD_BYTES: usize = 256 * 1024;
 #[cfg(not(fuzzing))]
 pub const MAX_SAMPLES_PER_TRACK: usize = 2_000_000;
@@ -130,6 +131,21 @@ pub struct Mp4IndexSummary {
     pub gops: Vec<GopIndexEntry>,
 }
 
+impl Mp4IndexSummary {
+    /// The same totals with an empty `gops` table.
+    pub fn without_gops(&self) -> Self {
+        Self {
+            gops: Vec::new(),
+            duration_us: self.duration_us,
+            video_codec: self.video_codec.clone(),
+            video_samples: self.video_samples,
+            audio_codec: self.audio_codec.clone(),
+            audio_samples: self.audio_samples,
+            gop_count: self.gop_count,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct BoxHeader {
     pub box_type: [u8; 4],
@@ -202,6 +218,9 @@ fn iter_boxes(data: &[u8]) -> Result<Vec<([u8; 4], &[u8])>, Mp4Error> {
         let end = pos
             .checked_add(hdr.total_size as usize)
             .ok_or(Mp4Error::Overflow("box body end"))?;
+        if out.len() >= MAX_BOXES {
+            return Err(Mp4Error::Invalid("too many boxes in container"));
+        }
         out.push((hdr.box_type, &data[start..end]));
         pos = end;
     }
@@ -209,10 +228,16 @@ fn iter_boxes(data: &[u8]) -> Result<Vec<([u8; 4], &[u8])>, Mp4Error> {
 }
 
 fn find_child<'a>(data: &'a [u8], target: &[u8; 4]) -> Result<Option<&'a [u8]>, Mp4Error> {
-    for (bt, body) in iter_boxes(data)? {
-        if &bt == target {
-            return Ok(Some(body));
+    // Stops at the match and allocates nothing: a 64 MiB `moov` can hold millions of
+    // tiny boxes, and this runs a dozen times per track.
+    let mut rest = data;
+    while !rest.is_empty() {
+        let hdr = parse_box_header(rest, rest.len() as u64)?;
+        let (whole, tail) = rest.split_at(hdr.total_size as usize);
+        if &hdr.box_type == target {
+            return Ok(Some(&whole[hdr.header_len as usize..]));
         }
+        rest = tail;
     }
     Ok(None)
 }

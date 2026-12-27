@@ -54,6 +54,9 @@ enum Cmd {
     },
 }
 
+const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+const STALL_TIMEOUT: Duration = Duration::from_secs(5);
+
 fn fill_deterministic_payload(len: usize, gop_id: u64, chunk_seq: u64, is_audio: bool) -> Vec<u8> {
     let mut out = vec![0u8; len];
     let tag: u8 = if is_audio { 0xA5 } else { 0x5A };
@@ -106,14 +109,20 @@ async fn handle_client_connection(
     client_rtts_us: Arc<Mutex<HashMap<u32, u32>>>,
 ) -> Result<()> {
     // 1. Accept bidirectional control stream and decode ClientHello.
-    let (mut ctrl_send, mut ctrl_recv) = conn
-        .accept_bi()
-        .await
-        .context("failed to accept control stream")?;
-
-    let Some((hello_hdr, hello_payload)) = read_moq_frame(&mut ctrl_recv).await? else {
-        bail!("client closed control stream before ClientHello");
+    let setup = async {
+        let (send, mut recv) = conn
+            .accept_bi()
+            .await
+            .context("failed to accept control stream")?;
+        let hello = read_moq_frame(&mut recv)
+            .await?
+            .context("client closed control stream before ClientHello")?;
+        anyhow::Ok((send, recv, hello))
     };
+    let (mut ctrl_send, mut ctrl_recv, (hello_hdr, hello_payload)) =
+        tokio::time::timeout(HELLO_TIMEOUT, setup)
+            .await
+            .context("client did not complete its hello in time")??;
     if hello_hdr.msg_type != MoqMsgType::ClientHello {
         bail!("expected ClientHello, got {:?}", hello_hdr.msg_type);
     }
@@ -176,10 +185,15 @@ async fn handle_client_connection(
     let mut active_audio: Option<(u64, quinn::SendStream)> = None;
     let mut active_video: Option<(u64, quinn::SendStream)> = None;
 
-    while let Some(chunk) = sub.next().await {
-        if conn.close_reason().is_some() {
-            break;
-        }
+    loop {
+        // Without this, a viewer leaving a quiet channel would keep its slot.
+        let chunk = tokio::select! {
+            _ = conn.closed() => break,
+            chunk = sub.next() => match chunk {
+                Some(c) => c,
+                None => break,
+            },
+        };
         let hdr = chunk.to_moq_header();
         let frame_bytes = moq::encode_frame(&hdr, &chunk)?;
         let is_audio = chunk.is_audio();
@@ -201,15 +215,17 @@ async fn handle_client_connection(
             if let Some((_, mut old_stream)) = slot.take() {
                 let _ = old_stream.finish();
             }
-            let new_stream = match conn.open_uni().await {
-                Ok(s) => s,
-                Err(_) => break,
+            let new_stream = match tokio::time::timeout(STALL_TIMEOUT, conn.open_uni()).await {
+                Ok(Ok(s)) => s,
+                _ => break,
             };
             *slot = Some((gop_id, new_stream));
         }
 
         if let Some((_, stream)) = slot.as_mut() {
-            if stream.write_all(&frame_bytes).await.is_err() {
+            // A viewer that stops reading must not keep media pinned in the arena.
+            let sent = tokio::time::timeout(STALL_TIMEOUT, stream.write_all(&frame_bytes)).await;
+            if !matches!(sent, Ok(Ok(()))) {
                 break;
             }
         }

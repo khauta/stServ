@@ -15,6 +15,24 @@ int main() {
     const char* vec = "123456789";
     assert(crc32c(reinterpret_cast<const uint8_t*>(vec), 9u) == 0xE3069283u);
 
+    // 1b. The fast paths must match the bit-by-bit definition at every length and alignment.
+    {
+        std::mt19937 crc_rng(7u);
+        std::vector<uint8_t> data(300u);
+        for (auto& b : data) b = static_cast<uint8_t>(crc_rng());
+        for (size_t start = 0; start < 9u; ++start) {
+            for (size_t len = 0; start + len <= data.size(); ++len) {
+                uint32_t ref = 0xFFFFFFFFu;
+                for (size_t i = 0; i < len; ++i) {
+                    ref ^= data[start + i];
+                    for (int b = 0; b < 8; ++b) ref = (ref >> 1) ^ ((ref & 1u) != 0u ? 0x82F63B78u : 0u);
+                }
+                assert(crc32c(data.data() + start, len) == ~ref);
+                assert(~crc32c_update_portable(0xFFFFFFFFu, data.data() + start, len) == ~ref);
+            }
+        }
+    }
+
     // 2. Round-trip Object frame & verify MoQ GOP/track stream ID independence.
     const uint8_t media[137] = { 0x00, 0x00, 0x00, 0x01, 0x65, 0x42, 0x99 };
     MoqObjectHeader tx;

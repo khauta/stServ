@@ -92,16 +92,63 @@ pub struct MoqTelemetry {
 
 /// Castagnoli CRC-32C (reflected polynomial `0x82F63B78`).
 pub fn crc32c(data: &[u8]) -> u32 {
-    const POLY: u32 = 0x82F6_3B78;
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (POLY & mask);
-        }
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("sse4.2") {
+        // Safety: the required CPU feature was just detected.
+        return !unsafe { crc32c_sse42(!0, data) };
     }
-    !crc
+    !crc32c_table(!0, data)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.2")]
+unsafe fn crc32c_sse42(crc: u32, data: &[u8]) -> u32 {
+    use std::arch::x86_64::{_mm_crc32_u64, _mm_crc32_u8};
+    let words = data.chunks_exact(8);
+    let tail = words.remainder();
+    let wide = words.fold(u64::from(crc), |c, w| {
+        _mm_crc32_u64(c, u64::from_le_bytes(w.try_into().unwrap()))
+    });
+    tail.iter().fold(wide as u32, |c, &b| _mm_crc32_u8(c, b))
+}
+
+/// Slicing-by-8 tables: `T[k][b]` advances byte `b` through `k` further zero bytes.
+static CRC_TABLES: [[u32; 256]; 8] = {
+    let mut t = [[0u32; 256]; 8];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            c = (c >> 1) ^ if c & 1 != 0 { 0x82F6_3B78 } else { 0 };
+            bit += 1;
+        }
+        t[0][i] = c;
+        i += 1;
+    }
+    let mut k = 1;
+    while k < 8 {
+        let mut i = 0;
+        while i < 256 {
+            let prev = t[k - 1][i];
+            t[k][i] = (prev >> 8) ^ t[0][(prev & 0xFF) as usize];
+            i += 1;
+        }
+        k += 1;
+    }
+    t
+};
+
+fn crc32c_table(crc: u32, data: &[u8]) -> u32 {
+    let t = &CRC_TABLES;
+    let words = data.chunks_exact(8);
+    let tail = words.remainder();
+    let crc = words.fold(crc, |c, w| {
+        let x = u64::from_le_bytes(w.try_into().unwrap()) ^ u64::from(c);
+        (0..8).fold(0, |acc, i| acc ^ t[7 - i][(x >> (8 * i)) as usize & 0xFF])
+    });
+    tail.iter()
+        .fold(crc, |c, &b| (c >> 8) ^ t[0][((c ^ u32::from(b)) & 0xFF) as usize])
 }
 
 pub fn encode_frame(hdr: &MoqObjectHeader, payload: &[u8]) -> Result<Vec<u8>, ScError> {
@@ -288,4 +335,25 @@ pub fn decode_telemetry(payload: &[u8]) -> Result<MoqTelemetry, ScError> {
         client_rtt_us: u32::from_be_bytes(payload[32..36].try_into().unwrap()),
         audio_out_latency_us: i64::from_be_bytes(payload[36..44].try_into().unwrap()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crc32c_matches_the_bitwise_definition_on_every_path() {
+        assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+        let data: Vec<u8> = (0..300u32).map(|i| (i * 167 + 13) as u8).collect();
+        for start in 0..9 {
+            for end in start..data.len() {
+                let d = &data[start..end];
+                let want = !d.iter().fold(!0u32, |c, &b| {
+                    (0..8).fold(c ^ u32::from(b), |c, _| (c >> 1) ^ if c & 1 != 0 { 0x82F6_3B78 } else { 0 })
+                });
+                assert_eq!(crc32c(d), want);
+                assert_eq!(!crc32c_table(!0, d), want);
+            }
+        }
+    }
 }

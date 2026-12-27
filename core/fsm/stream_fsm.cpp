@@ -9,7 +9,11 @@ namespace {
 
 constexpr float kRateEpsilon = 1e-3f;
 
+/* NaN compares false with everything, so it must be mapped into range explicitly. */
 [[nodiscard]] float clamp_f(float v, float lo, float hi) noexcept {
+    if (std::isnan(v)) {
+        return lo <= 0.0f && hi >= 0.0f ? 0.0f : lo;
+    }
     return v < lo ? lo : (v > hi ? hi : v);
 }
 

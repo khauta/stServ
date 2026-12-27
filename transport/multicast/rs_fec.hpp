@@ -88,6 +88,7 @@ ErrorCode fec_decode_packet(const uint8_t* buf,
  */
 class MulticastFecGroup {
 public:
+    static constexpr uint32_t kReorderWindowGroups = 64u;
     static constexpr size_t kMaxShardBytes = 1200u; // Safe beneath Ethernet/Wi-Fi 1500B MTU
 
     ErrorCode packetize_chunk(const ReedSolomonCodec& rs,

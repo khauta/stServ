@@ -1,7 +1,9 @@
 use anyhow::{bail, Context, Result};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use std::collections::hash_map::RandomState;
 use std::fs;
+use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -45,8 +47,18 @@ pub fn generate_ephemeral_ca_and_leaf() -> Result<(
     CertificateDer<'static>,
 )> {
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("streamcore_tls_{}_{}", std::process::id(), seq));
-    fs::create_dir_all(&dir).context("failed to create temp dir for ephemeral TLS cert")?;
+    let dir = std::env::temp_dir().join(format!(
+        "streamcore_tls_{}_{}_{:016x}",
+        std::process::id(),
+        seq,
+        RandomState::new().build_hasher().finish()
+    ));
+    // The private key passes through here, so the directory must be new and ours
+    // alone: another local user could prepare one under a predictable name.
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(&dir).context("failed to create temp dir for ephemeral TLS cert")?;
     let _guard = TempDirGuard(dir.clone());
 
     let ca_key = dir.join("ca_key.pem");
@@ -148,8 +160,11 @@ pub fn build_server_config(
         .context("failed to build QUIC server crypto config")?;
     let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
     let mut transport = quinn::TransportConfig::default();
-    transport.max_concurrent_uni_streams(512u32.into());
-    transport.max_concurrent_bidi_streams(16u32.into());
+    // Viewers open one control stream and nothing else; more would only tie up memory.
+    transport.max_concurrent_uni_streams(0u32.into());
+    transport.max_concurrent_bidi_streams(1u32.into());
+    // Keeps viewers connected while a channel is quiet; dead peers still time out.
+    transport.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
     server_cfg.transport_config(Arc::new(transport));
     Ok(server_cfg)
 }

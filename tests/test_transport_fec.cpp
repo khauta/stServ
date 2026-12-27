@@ -6,6 +6,7 @@
 #include <cstring>
 #include <memory>
 #include <random>
+#include <utility>
 #include <vector>
 
 int main() {
@@ -111,6 +112,32 @@ int main() {
         assert(complete);
         assert(out_len == kChunkLen);
         assert(std::memcmp(out.data(), chunk.data(), kChunkLen) == 0);
+    }
+
+    // 2b. A straggler from the previous group must not discard the current one.
+    {
+        ReedSolomonCodec rs;
+        assert(rs.init(4u, 2u) == ErrorCode::Ok);
+        auto fec = std::make_unique<MulticastFecGroup>();
+        auto rx = std::make_unique<MulticastFecGroup>();
+        const std::vector<uint8_t> chunk(400u, 0x5Au);
+        std::vector<uint8_t> g1(6u * 256u), g2(6u * 256u), out(512u);
+        size_t n = 0, len = 0, out_len = 0;
+        bool complete = false;
+        for (auto* g : { &g1, &g2 }) {
+            assert(fec->packetize_chunk(rs, g == &g1 ? 1u : 2u, 0u, 0u, 0, 2u, 0u, chunk.data(), chunk.size(),
+                                        g->data(), 256u, 6u, &n, &len) == ErrorCode::Ok);
+        }
+        const std::pair<uint8_t*, size_t> arrival[] = {
+            { g1.data(), 0u }, { g2.data(), 0u }, { g2.data(), 1u }, { g2.data(), 2u },
+            { g1.data(), 5u }, { g2.data(), 4u } };
+        for (const auto& [buf, idx] : arrival) {
+            assert(!complete);
+            assert(rx->ingest_packet(buf + idx * 256u, len, out.data(), out.size(), &out_len, &complete) ==
+                   ErrorCode::Ok);
+        }
+        assert(complete && out_len == chunk.size());
+        assert(std::memcmp(out.data(), chunk.data(), chunk.size()) == 0);
     }
 
     // 3. Large RS(16, 4) random 4-erasure stress (50 trials).

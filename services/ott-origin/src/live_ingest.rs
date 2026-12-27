@@ -178,9 +178,9 @@ impl IngestSession<'_> {
         };
         match self.engine.publish_chunk(desc, payload) {
             Ok(_) => {}
-            // A slow subscriber is holding old GOPs. Fan-out misses this frame, but the
+            // Old GOPs are in use, or this one outgrew the cache. Fan-out misses this frame, but the
             // publisher and the HLS packager must not be cut off because of it.
-            Err(ScError::ArenaPinned) => {
+            Err(ScError::ArenaPinned | ScError::ArenaFull) => {
                 st.arena_drops.fetch_add(1, Ordering::Relaxed);
             }
             Err(e) => return Err(e.into()),

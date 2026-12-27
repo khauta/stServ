@@ -3,6 +3,11 @@
 
 #include <cstring>
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#  include <tmmintrin.h>
+#  define SC_GF_SSSE3 1
+#endif
+
 namespace streamcore::transport {
 
 namespace {
@@ -50,6 +55,49 @@ constexpr GfTables kGf{};
     }
     const size_t idx = (static_cast<size_t>(kGf.log[base]) * exp) % 255u;
     return kGf.exp[idx];
+}
+
+#if defined(SC_GF_SSSE3)
+/* 16 products per step: PSHUFB performs the two nibble lookups. Returns bytes done. */
+__attribute__((target("ssse3"))) size_t gf_mul_add_ssse3(uint8_t* dst,
+                                                          const uint8_t* src,
+                                                          const uint8_t* lo,
+                                                          const uint8_t* hi,
+                                                          size_t len) noexcept {
+    const __m128i tlo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(lo));
+    const __m128i thi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(hi));
+    const __m128i mask = _mm_set1_epi8(0x0F);
+    size_t b = 0;
+    for (; b + 16u <= len; b += 16u) {
+        const __m128i s = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + b));
+        const __m128i d = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dst + b));
+        const __m128i l = _mm_shuffle_epi8(tlo, _mm_and_si128(s, mask));
+        const __m128i h = _mm_shuffle_epi8(thi, _mm_and_si128(_mm_srli_epi64(s, 4), mask));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + b), _mm_xor_si128(d, _mm_xor_si128(l, h)));
+    }
+    return b;
+}
+#endif
+
+/* dst ^= coeff * src. Multiplication distributes over XOR, so two 16-entry nibble
+ * tables replace the branchy log/exp lookup per byte. */
+void gf_mul_add(uint8_t* dst, const uint8_t* src, uint8_t coeff, size_t len) noexcept {
+    uint8_t lo[16];
+    uint8_t hi[16];
+    for (size_t i = 0; i < 16u; ++i) {
+        lo[i] = gf_mul(coeff, static_cast<uint8_t>(i));
+        hi[i] = gf_mul(coeff, static_cast<uint8_t>(i << 4));
+    }
+    size_t b = 0;
+#if defined(SC_GF_SSSE3)
+    static const bool has_ssse3 = __builtin_cpu_supports("ssse3") != 0;
+    if (has_ssse3) {
+        b = gf_mul_add_ssse3(dst, src, lo, hi, len);
+    }
+#endif
+    for (; b < len; ++b) {
+        dst[b] = static_cast<uint8_t>(dst[b] ^ lo[src[b] & 0x0Fu] ^ hi[src[b] >> 4]);
+    }
 }
 
 /* Invert square n×n matrix over GF(2^8) using Gauss-Jordan elimination. */
@@ -208,20 +256,7 @@ ErrorCode ReedSolomonCodec::encode(const uint8_t* const* data_ptrs,
             if (coeff == 0u) {
                 continue;
             }
-            const uint8_t* src = data_ptrs[d];
-            if (coeff == 1u) {
-                for (size_t b = 0; b < shard_len; ++b) {
-                    dst[b] ^= src[b];
-                }
-            } else {
-                const uint8_t log_c = kGf.log[coeff];
-                for (size_t b = 0; b < shard_len; ++b) {
-                    const uint8_t v = src[b];
-                    if (v != 0u) {
-                        dst[b] ^= kGf.exp[static_cast<size_t>(log_c) + static_cast<size_t>(kGf.log[v])];
-                    }
-                }
-            }
+            gf_mul_add(dst, data_ptrs[d], coeff, shard_len);
         }
     }
     return ErrorCode::Ok;
@@ -288,20 +323,7 @@ ErrorCode ReedSolomonCodec::decode(uint8_t* const* shards,
             if (coeff == 0u) {
                 continue;
             }
-            const uint8_t* src = chosen_ptrs[c];
-            if (coeff == 1u) {
-                for (size_t b = 0; b < shard_len; ++b) {
-                    dst[b] ^= src[b];
-                }
-            } else {
-                const uint8_t log_c = kGf.log[coeff];
-                for (size_t b = 0; b < shard_len; ++b) {
-                    const uint8_t v = src[b];
-                    if (v != 0u) {
-                        dst[b] ^= kGf.exp[static_cast<size_t>(log_c) + static_cast<size_t>(kGf.log[v])];
-                    }
-                }
-            }
+            gf_mul_add(dst, chosen_ptrs[c], coeff, shard_len);
         }
     }
     return ErrorCode::Ok;
@@ -510,6 +532,15 @@ ErrorCode MulticastFecGroup::ingest_packet(const uint8_t* packet,
         return rc;
     }
 
+    if (active_ && hdr.group_id != active_hdr_.group_id) {
+        // Networks reorder packets: a straggler from a recent group must not wipe the
+        // shards already collected for the current one. A larger step back means the
+        // sender restarted its numbering.
+        const uint32_t behind = active_hdr_.group_id - hdr.group_id;
+        if (behind <= kReorderWindowGroups) {
+            return ErrorCode::Ok;
+        }
+    }
     if (!active_ || hdr.group_id != active_hdr_.group_id) {
         reset_receive(hdr);
     }
@@ -518,7 +549,8 @@ ErrorCode MulticastFecGroup::ingest_packet(const uint8_t* packet,
     }
     if (hdr.data_shards_k != active_hdr_.data_shards_k ||
         hdr.parity_shards_m != active_hdr_.parity_shards_m ||
-        hdr.shard_len != active_hdr_.shard_len) {
+        hdr.shard_len != active_hdr_.shard_len ||
+        hdr.original_len != active_hdr_.original_len) {
         return ErrorCode::InvalidArg;
     }
     if (present_[hdr.shard_index]) {

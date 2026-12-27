@@ -63,6 +63,8 @@ struct MoqTelemetry {
 
 /* Castagnoli CRC-32C (reflected poly 0x82F63B78). */
 [[nodiscard]] uint32_t crc32c_update(uint32_t crc, const uint8_t* data, size_t len) noexcept;
+/* Same result without CPU-specific instructions; the fallback on other CPUs. */
+[[nodiscard]] uint32_t crc32c_update_portable(uint32_t crc, const uint8_t* data, size_t len) noexcept;
 [[nodiscard]] uint32_t crc32c(const uint8_t* data, size_t len) noexcept;
 
 /* Generic framed object encode/decode (bounds-checked, CRC-32C verified). */

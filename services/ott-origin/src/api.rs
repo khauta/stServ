@@ -1,19 +1,22 @@
 //! Axum HTTP/1.1 REST + streaming MoQ origin router.
 
-use crate::channel_hub::{format_fsm, OriginState};
+use crate::channel_hub::{format_fsm, ChannelError, OriginState, SEGMENT_BUDGET_KIB};
 use crate::cmaf::{self, CmafSample, CmafTrackInit, CmafTrackKind};
 use crate::live_hls::LiveHlsError;
 use crate::manifest;
 use crate::mp4::Mp4TrackKind;
 use crate::playout::EpgEntry;
+use crate::upload::{DeleteOutcome, StreamUploadError};
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::StatusCode;
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use streamcore::moq;
 use streamcore::TrackMask;
 
@@ -111,33 +114,95 @@ fn err_resp(status: StatusCode, msg: impl std::fmt::Display) -> Response {
     (status, Json(serde_json::json!({ "error": msg.to_string() }))).into_response()
 }
 
+fn channel_err(e: ChannelError) -> Response {
+    let status = match e {
+        ChannelError::InvalidId => StatusCode::BAD_REQUEST,
+        ChannelError::LimitReached(_) => StatusCode::TOO_MANY_REQUESTS,
+        ChannelError::Engine(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    err_resp(status, e)
+}
+
 pub fn build_router(state: OriginState) -> Router {
-    Router::new()
+    // What players fetch. Public, and readable by web players on any site.
+    let playback = Router::new()
         .route("/healthz", get(|| async { Json(serde_json::json!({ "status": "ok" })) }))
-        .route("/v1/channels", get(list_channels).post(create_channel))
-        .route("/v1/channels/{id}/telemetry", get(channel_telemetry))
-        .route("/v1/channels/{id}/ingest", post(ingest_live))
-        .route("/v1/channels/{id}/hls/init", put(put_live_init))
         .route("/v1/channels/{id}/hls/master.m3u8", get(live_master))
         .route("/v1/channels/{id}/hls/{track}/playlist.m3u8", get(live_playlist))
         .route("/v1/channels/{id}/hls/{track}/init.mp4", get(live_init))
         .route("/v1/channels/{id}/hls/{track}/seg/{name}", get(live_segment))
         .route("/v1/channels/{id}/hls/{track}/part/{name}", get(live_part))
-        .route("/v1/channels/{id}/epg", put(put_epg).get(get_epg))
-        .route("/v1/channels/{id}/epg/step", post(step_epg))
-        .route("/v1/channels/{id}/switch-live", post(switch_live))
-        .route("/v1/channels/{id}/switch-vod", post(switch_vod))
-        .route("/v1/channels/{id}/mint", post(mint_jit))
         .route("/v1/channels/{id}/stream", get(stream_channel))
-        .route("/v1/uploads", post(create_upload).layer(DefaultBodyLimit::disable()))
-        .route("/v1/uploads/{id}", get(get_upload))
-        .route("/v1/assets", get(list_assets))
         .route("/v1/assets/{id}/cmaf/init.mp4", get(cmaf_init))
         .route("/v1/assets/{id}/cmaf/seg/{gop_id}", get(cmaf_segment))
         .route("/v1/assets/{id}/cmaf/master.m3u8", get(cmaf_master))
         .route("/v1/assets/{id}/cmaf/playlist.m3u8", get(cmaf_playlist))
         .route("/v1/assets/{id}/cmaf/manifest.mpd", get(cmaf_dash_manifest))
+        .layer(middleware::map_response(allow_any_site));
+
+    let management = Router::new()
+        .route("/v1/channels", get(list_channels).post(create_channel))
+        .route("/v1/channels/{id}", delete(delete_channel))
+        .route("/v1/channels/{id}/telemetry", get(channel_telemetry))
+        .route("/v1/channels/{id}/ingest", post(ingest_live))
+        .route("/v1/channels/{id}/hls/init", put(put_live_init))
+        .route("/v1/channels/{id}/epg", put(put_epg).get(get_epg))
+        .route("/v1/channels/{id}/epg/step", post(step_epg))
+        .route("/v1/channels/{id}/switch-live", post(switch_live))
+        .route("/v1/channels/{id}/switch-vod", post(switch_vod))
+        .route("/v1/channels/{id}/mint", post(mint_jit))
+        .route("/v1/uploads", post(create_upload).layer(DefaultBodyLimit::disable()))
+        .route("/v1/uploads/{id}", get(get_upload))
+        .route("/v1/assets", get(list_assets))
+        .route("/v1/assets/{id}", delete(delete_asset))
+        .route_layer(middleware::from_fn_with_state(state.clone(), authorize));
+
+    playback
+        .merge(management)
+        .layer(middleware::map_response(no_sniff))
         .with_state(state)
+}
+
+async fn allow_any_site(mut resp: Response) -> Response {
+    resp.headers_mut()
+        .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    resp
+}
+
+async fn no_sniff(mut resp: Response) -> Response {
+    resp.headers_mut()
+        .insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    resp
+}
+
+/// Guards the management routes.
+async fn authorize(State(state): State<OriginState>, req: Request, next: Next) -> Response {
+    match denial(state.api_token.as_deref(), req.headers()) {
+        Some(resp) => resp,
+        None => next.run(req).await,
+    }
+}
+
+fn denial(token: Option<&str>, headers: &HeaderMap) -> Option<Response> {
+    let get = |name| headers.get(name).and_then(|v: &HeaderValue| v.to_str().ok());
+    if let Some(token) = token {
+        let given = get(header::AUTHORIZATION).and_then(|v| v.strip_prefix("Bearer "));
+        // Comparing digests takes the same time wherever the first difference is.
+        if given.is_some_and(|g| Sha256::digest(g) == Sha256::digest(token)) {
+            return None;
+        }
+        let mut resp = err_resp(StatusCode::UNAUTHORIZED, "missing or invalid API token");
+        resp.headers_mut()
+            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        return Some(resp);
+    }
+    // Without a token, any web page the operator visits could otherwise send commands
+    // to a server on localhost or the local network.
+    let site = headers.get(header::ORIGIN)?.to_str().ok().and_then(|o| o.split_once("://"));
+    if site.is_some_and(|(_, host)| Some(host) == get(header::HOST)) {
+        return None;
+    }
+    Some(err_resp(StatusCode::FORBIDDEN, "cross-site requests are not allowed"))
 }
 
 async fn list_channels(State(state): State<OriginState>) -> Response {
@@ -149,12 +214,20 @@ async fn create_channel(
     Json(req): Json<CreateChannelReq>,
 ) -> Response {
     match state.get_or_create_channel(&req.channel_id).await {
+        Err(e) => channel_err(e),
         Ok(ch) => (
             StatusCode::CREATED,
             Json(serde_json::json!({ "channel_id": ch.id })),
         )
             .into_response(),
-        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn delete_channel(State(state): State<OriginState>, Path(id): Path<String>) -> Response {
+    if state.remove_channel(&id).await {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        err_resp(StatusCode::NOT_FOUND, "channel not found")
     }
 }
 
@@ -181,7 +254,7 @@ async fn channel_telemetry(
         arena_bytes_capacity: tel.arena_bytes_capacity,
         live_ingest: ch.live_ingest.stats(),
         hls_rejected_frames: ch.live_hls.rejected_frames(),
-        playout: ch.playout.lock().await.status(),
+        playout: ch.playout_status(),
         origin_fetch: state.minter.stats(),
     };
     Json(resp).into_response()
@@ -194,7 +267,7 @@ async fn ingest_live(
 ) -> Response {
     let ch = match state.get_or_create_channel(&id).await {
         Ok(c) => c,
-        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => return channel_err(e),
     };
     let Some(mut session) = ch.live_ingest.begin(&ch.engine, &ch.live_hls) else {
         return err_resp(StatusCode::CONFLICT, "channel already has an active publisher");
@@ -232,16 +305,21 @@ fn live_err(e: LiveHlsError) -> Response {
 
 fn media_resp(content_type: &'static str, cache: &'static str, body: impl Into<Body>) -> Response {
     let headers = [
-        (axum::http::header::CONTENT_TYPE, content_type),
-        (axum::http::header::CACHE_CONTROL, cache),
+        (header::CONTENT_TYPE, content_type),
+        (header::CACHE_CONTROL, cache),
     ];
     (headers, body.into()).into_response()
 }
 
+const STEP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+/// A viewer that accepts no data for this long is disconnected.
+const VIEWER_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const PUBLISHER_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const M3U8: &str = "application/vnd.apple.mpegurl";
 const NO_CACHE: &str = "no-cache";
 const LIVE_MEDIA_CACHE: &str = "public, max-age=60";
+/// Asset ids are never reused, so their media never changes.
+const VOD_MEDIA_CACHE: &str = "public, max-age=31536000, immutable";
 
 /// Resolve `{id}` and `{track}` of a live HLS route.
 async fn live_track(
@@ -264,7 +342,7 @@ async fn live_track(
 async fn put_live_init(State(state): State<OriginState>, Path(id): Path<String>, body: Bytes) -> Response {
     let ch = match state.get_or_create_channel(&id).await {
         Ok(c) => c,
-        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => return channel_err(e),
     };
     match ch.live_hls.configure(&body) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -324,7 +402,15 @@ async fn live_segment(
         Err(resp) => return resp,
     };
     match ch.live_hls.segment(kind, msn) {
-        Ok(parts) => media_resp(mime, LIVE_MEDIA_CACHE, parts.concat()),
+        Ok(parts) => {
+            // Send the shared part buffers as they are; joining them would copy the
+            // whole segment for every viewer.
+            let len: usize = parts.iter().map(Bytes::len).sum();
+            let body = futures_util::stream::iter(parts.into_iter().map(Ok::<_, std::convert::Infallible>));
+            let mut resp = media_resp(mime, LIVE_MEDIA_CACHE, Body::from_stream(body));
+            resp.headers_mut().insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+            resp
+        }
         Err(e) => live_err(e),
     }
 }
@@ -355,9 +441,15 @@ async fn put_epg(
     Path(id): Path<String>,
     Json(entries): Json<Vec<EpgEntry>>,
 ) -> Response {
+    for entry in &entries {
+        // Report a bad URL to whoever is scheduling it, not when it goes on air.
+        if let Err(e) = state.minter.check_url(&entry.asset_url).await {
+            return err_resp(StatusCode::BAD_REQUEST, format!("program {}: {e:#}", entry.program_id));
+        }
+    }
     let ch = match state.get_or_create_channel(&id).await {
         Ok(c) => c,
-        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => return channel_err(e),
     };
     let mut playout = ch.playout.lock().await;
     playout.set_schedule(entries);
@@ -368,8 +460,7 @@ async fn get_epg(State(state): State<OriginState>, Path(id): Path<String>) -> Re
     let Some(ch) = state.get_channel(&id).await else {
         return err_resp(StatusCode::NOT_FOUND, "channel not found");
     };
-    let status = ch.playout.lock().await.status();
-    Json(status).into_response()
+    Json(ch.playout_status()).into_response()
 }
 
 async fn step_epg(State(state): State<OriginState>, Path(id): Path<String>) -> Response {
@@ -377,7 +468,12 @@ async fn step_epg(State(state): State<OriginState>, Path(id): Path<String>) -> R
         return err_resp(StatusCode::NOT_FOUND, "channel not found");
     };
     let mut playout = ch.playout.lock().await;
-    match playout.step_next_gop(&state.minter, &ch.engine, TrackMask::ALL).await {
+    let step = playout.step_next_gop(&state.minter, &ch.engine, TrackMask::ALL);
+    // The playout lock is held meanwhile, and switching to live needs it.
+    let result = tokio::time::timeout(STEP_TIMEOUT, step)
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("asset origin too slow, step abandoned")));
+    match result {
         Ok(Some((program_id, mint))) => Json(serde_json::json!({
             "program_id": program_id,
             "mint": mint,
@@ -419,7 +515,7 @@ async fn mint_jit(
 ) -> Response {
     let ch = match state.get_or_create_channel(&id).await {
         Ok(c) => c,
-        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => return channel_err(e),
     };
     let tracks = parse_tracks(&req.tracks);
     match state
@@ -454,19 +550,32 @@ async fn stream_channel(
         Err(e) => return err_resp(StatusCode::SERVICE_UNAVAILABLE, e),
     };
     let limit = q.limit.unwrap_or(usize::MAX);
-    let body_stream = futures_util::StreamExt::map(
-        futures_util::StreamExt::take(sub, limit),
-        |chunk| {
-            let hdr = chunk.to_moq_header();
-            moq::encode_frame(&hdr, &chunk)
+    // A separate task empties the subscription, so a viewer that stops reading is cut
+    // off instead of holding media in the channel's shared cache.
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(8);
+    tokio::spawn(async move {
+        let mut sub = sub;
+        for _ in 0..limit {
+            let next = tokio::select! {
+                () = tx.closed() => return,
+                chunk = futures_util::StreamExt::next(&mut sub) => chunk,
+            };
+            let Some(chunk) = next else { return };
+            let frame = moq::encode_frame(&chunk.to_moq_header(), &chunk)
                 .map(Bytes::from)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))
-        },
-    );
+                .map_err(|e| std::io::Error::other(e.to_string()));
+            drop(chunk);
+            match tokio::time::timeout(VIEWER_STALL_TIMEOUT, tx.send(frame)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) | Err(_) => return,
+            }
+        }
+    });
+    let body_stream = futures_util::stream::unfold(rx, |mut rx| async { rx.recv().await.map(|f| (f, rx)) });
 
     Response::builder()
         .status(StatusCode::OK)
-        .header(axum::http::header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::CONTENT_TYPE, "application/octet-stream")
         .body(Body::from_stream(body_stream))
         .unwrap()
 }
@@ -478,27 +587,61 @@ async fn create_upload(
 ) -> Response {
     let stream = body.into_data_stream();
     match state.uploads.submit_stream(q.filename, stream, q.normalize).await {
-        Ok(rec) => (StatusCode::ACCEPTED, Json(rec)).into_response(),
-        Err(crate::upload::StreamUploadError::TooLarge { .. }) => {
+        Ok(rec) => (StatusCode::ACCEPTED, Json(&*rec)).into_response(),
+        Err(StreamUploadError::TooLarge { .. }) => {
             err_resp(StatusCode::PAYLOAD_TOO_LARGE, "upload exceeded maximum allowed size")
         }
-        Err(e @ crate::upload::StreamUploadError::Empty)
-        | Err(e @ crate::upload::StreamUploadError::Stream(_)) => {
+        Err(e @ StreamUploadError::Empty)
+        | Err(e @ StreamUploadError::Stream(_)) => {
             err_resp(StatusCode::BAD_REQUEST, e)
         }
+        Err(e @ StreamUploadError::Idle) => err_resp(StatusCode::REQUEST_TIMEOUT, e),
+        Err(e @ StreamUploadError::Busy) => {
+            let mut resp = err_resp(StatusCode::SERVICE_UNAVAILABLE, e);
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
+            resp
+        }
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn delete_asset(State(state): State<OriginState>, Path(id): Path<String>) -> Response {
+    match state.uploads.delete(&id).await {
+        Ok(DeleteOutcome::Deleted) => StatusCode::NO_CONTENT.into_response(),
+        Ok(DeleteOutcome::NotFound) => err_resp(StatusCode::NOT_FOUND, "asset not found"),
+        Ok(DeleteOutcome::InUse) => err_resp(StatusCode::CONFLICT, "asset is still being processed"),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 
 async fn get_upload(State(state): State<OriginState>, Path(id): Path<String>) -> Response {
     match state.uploads.get(&id).await {
-        Some(rec) => Json(rec).into_response(),
+        Some(rec) => Json(&*rec).into_response(),
         None => err_resp(StatusCode::NOT_FOUND, "upload not found"),
     }
 }
 
 async fn list_assets(State(state): State<OriginState>) -> Response {
-    Json(state.uploads.list().await).into_response()
+    // The per-GOP table runs to megabytes for a long movie; it is served per asset.
+    let list: Vec<_> = state
+        .uploads
+        .list()
+        .await
+        .iter()
+        .map(|rec| crate::upload::AssetRecord {
+            index_summary: rec.index_summary.as_ref().map(|s| s.without_gops()),
+            asset_id: rec.asset_id.clone(),
+            filename: rec.filename.clone(),
+            sha256: rec.sha256.clone(),
+            size_bytes: rec.size_bytes,
+            file_url: rec.file_url.clone(),
+            index_path: rec.index_path.clone(),
+            normalized_loudness: rec.normalized_loudness,
+            status: rec.status.clone(),
+        })
+        .collect();
+    Json(list).into_response()
 }
 
 async fn resolve_ready_asset(
@@ -512,7 +655,7 @@ async fn resolve_ready_asset(
         return Err(err_resp(StatusCode::CONFLICT, "asset is not ready"));
     }
     match state.minter.index_remote_asset(&rec.file_url).await {
-        Ok((total_size, idx, _)) => Ok((rec.file_url, total_size, idx)),
+        Ok((total_size, idx, _)) => Ok((rec.file_url.clone(), total_size, idx)),
         Err(e) => Err(err_resp(StatusCode::BAD_GATEWAY, e)),
     }
 }
@@ -555,7 +698,7 @@ async fn cmaf_init(
     match cmaf::build_init_segment(&tracks) {
         Ok(bytes) => Response::builder()
             .status(StatusCode::OK)
-            .header(axum::http::header::CONTENT_TYPE, "video/mp4")
+            .header(header::CONTENT_TYPE, "video/mp4")
             .body(Body::from(bytes))
             .unwrap(),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -660,9 +803,12 @@ fn build_cmaf_segment_from_ranges(
             &[]
         } else {
             let end = m.file_offset + u64::from(m.size);
-            let win = windows
-                .iter()
-                .find(|(ws, wb)| m.file_offset >= *ws && end <= ws + wb.len() as u64)
+            // Windows are sorted and disjoint, and each sample lies inside one.
+            let at = windows.partition_point(|(ws, _)| *ws <= m.file_offset);
+            let win = at
+                .checked_sub(1)
+                .map(|i| &windows[i])
+                .filter(|(ws, wb)| end <= ws + wb.len() as u64)
                 .ok_or((
                     StatusCode::BAD_GATEWAY,
                     "missing fetched window for sample".to_string(),
@@ -746,6 +892,12 @@ async fn cmaf_segment(
         .collect();
 
     let seq = (gop_id.saturating_add(1)).min(u64::from(u32::MAX)) as u32;
+    // Segments may be 64 MiB, so cap what all requests together hold in memory.
+    let bytes: u64 = slice.iter().map(|s| u64::from(s.size)).sum();
+    let kib = (bytes / 512 + 1).min(SEGMENT_BUDGET_KIB as u64) as u32; // Input plus output.
+    let Ok(_budget) = state.segment_budget.acquire_many(kib).await else {
+        return err_resp(StatusCode::SERVICE_UNAVAILABLE, "shutting down");
+    };
     // Execute each track GOP byte-range read & mux on an independent worker thread
     // so video GOPs never stall audio GOP reads or consume full-file RAM.
     let res = tokio::task::spawn_blocking(move || {
@@ -756,7 +908,8 @@ async fn cmaf_segment(
     match res {
         Ok(Ok(bytes)) => Response::builder()
             .status(StatusCode::OK)
-            .header(axum::http::header::CONTENT_TYPE, content_type)
+            .header(header::CONTENT_TYPE, content_type)
+            .header(header::CACHE_CONTROL, VOD_MEDIA_CACHE)
             .body(Body::from(bytes))
             .unwrap(),
         Ok(Err((code, msg))) => err_resp(code, msg),
@@ -765,43 +918,46 @@ async fn cmaf_segment(
 }
 
 async fn cmaf_master(State(state): State<OriginState>, Path(id): Path<String>) -> Response {
-    let (_url, total_size, index) = match resolve_ready_asset(&state, &id).await {
+    let (_url, _total, index) = match resolve_ready_asset(&state, &id).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let dur_s = (index.duration_us as f64 / 1_000_000.0).max(0.5);
-    let bandwidth_bps = ((total_size as f64 * 8.0) / dur_s).round() as u64;
-    let (video_uri, video_codec, width, height) = match index.video {
-        Some(ref v) => (
-            Some("playlist.m3u8?track=video".to_string()),
-            Some(cmaf::extract_video_codec_rfc6381(&v.stsd_body)),
-            v.width,
-            v.height,
-        ),
-        None => (None, None, 0, 0),
+    let mut spec = cmaf::MasterPlaylistSpec {
+        bandwidth_bps: 0,
+        width: 0,
+        height: 0,
+        video_uri: None,
+        video_codec: None,
+        audio_uri: None,
+        audio_codec: None,
     };
-    let (audio_uri, audio_codec) = match index.audio {
-        Some(ref a) => (
-            Some("playlist.m3u8?track=audio".to_string()),
-            Some(cmaf::extract_audio_codec_rfc6381(&a.stsd_body)),
-        ),
-        None => (None, None),
-    };
-    if video_uri.is_none() && audio_uri.is_none() {
+    for kind in [Mp4TrackKind::Video, Mp4TrackKind::Audio] {
+        let (track, spans) = match manifest::track_timeline(&index, kind) {
+            Ok(v) => v,
+            Err(manifest::ManifestError::MissingTrack(_)) => continue,
+            Err(e) => return err_resp(StatusCode::UNPROCESSABLE_ENTITY, e),
+        };
+        // Players pick a rendition by BANDWIDTH, so it must cover the worst segment.
+        spec.bandwidth_bps = spec
+            .bandwidth_bps
+            .saturating_add(manifest::peak_bandwidth(&spans, track.timescale));
+        let codec = manifest::codec_string(&track.stsd_body).ok();
+        if kind == Mp4TrackKind::Video {
+            spec.video_uri = Some("playlist.m3u8?track=video".to_string());
+            spec.video_codec = codec;
+            (spec.width, spec.height) = (track.width, track.height);
+        } else {
+            spec.audio_uri = Some("playlist.m3u8?track=audio".to_string());
+            spec.audio_codec = codec;
+        }
+    }
+    if spec.video_uri.is_none() && spec.audio_uri.is_none() {
         return err_resp(StatusCode::NOT_FOUND, "asset has no playable tracks");
     }
-    let m3u8 = cmaf::render_hls_master_playlist(&cmaf::MasterPlaylistSpec {
-        bandwidth_bps,
-        width,
-        height,
-        video_uri,
-        video_codec,
-        audio_uri,
-        audio_codec,
-    });
+    let m3u8 = cmaf::render_hls_master_playlist(&spec);
     Response::builder()
         .status(StatusCode::OK)
-        .header(axum::http::header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
+        .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
         .body(Body::from(m3u8))
         .unwrap()
 }
@@ -835,7 +991,7 @@ async fn cmaf_playlist(
     let m3u8 = cmaf::render_hls_media_playlist(&init_uri, &segs, 0, false);
     Response::builder()
         .status(StatusCode::OK)
-        .header(axum::http::header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
+        .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
         .body(Body::from(m3u8))
         .unwrap()
 }

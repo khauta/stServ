@@ -256,7 +256,15 @@ Systematic `GF(2^8)` Reed-Solomon (primitive poly `0x11D`, Vandermonde × `V_top
 | `GET /v1/channels/{id}/stream` | Stream framed `"MOQ1"` chunks | `?tracks=av\|audio\|video&offset_ms=0&limit=N` | `application/octet-stream` |
 | `POST /v1/uploads` | Queue async upload + GOP indexing | `?filename=x.mp4&normalize=false\|true` + raw body | `202 AssetRecord` |
 | `GET /v1/uploads/{id}` | Poll upload job (`Queued` → `Processing` → `Ready`/`Failed`) | — | `AssetRecord` |
-| `GET /v1/assets` | List cataloged uploaded assets | — | `AssetRecord[]` |
+| `GET /v1/assets` | List cataloged uploaded assets | — | `AssetRecord[]` with empty `index_summary.gops`; use `GET /v1/uploads/{id}` for the table |
+| `DELETE /v1/assets/{id}` | Delete a finished or failed asset and its files | — | `204`; `409` while it is processing |
+| `DELETE /v1/channels/{id}` | Remove a channel | — | `204` |
+
+**Access.** Playback routes (`/hls/…` reads, `/cmaf/…`, `/stream`) and `/healthz` are public and allow cross-origin reads. All other routes are management routes: with `SC_API_TOKEN` set they need `Authorization: Bearer <token>` (`401` otherwise); without it, requests from web pages on other origins get `403`.
+
+**Limits.** Channel ids are 1–128 characters of `A-Z a-z 0-9 . _ -`; creating more than `--max-channels` returns `429`. `file://` URLs must be inside `--storage-dir`; `http://` origins must resolve to public addresses unless `--allow-private-origins` is set. MoQ viewers can join existing channels and the default channel, but cannot create others; `ControlRate` and `ControlSeek` from viewers are ignored.
+
+**Storage.** A finished asset is `{id}.mp4`, `{id}.gop.json` and `{id}.asset.json`, reloaded at startup. Channels and EPG schedules are kept in memory only.
 
 ---
 

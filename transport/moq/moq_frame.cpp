@@ -2,6 +2,11 @@
 
 #include <cstring>
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#  include <nmmintrin.h>
+#  define SC_CRC32C_SSE42 1
+#endif
+
 namespace streamcore::transport {
 
 namespace {
@@ -35,6 +40,66 @@ inline bool is_valid_msg_type(uint8_t t) noexcept {
            t <= static_cast<uint8_t>(MoqMsgType::Telemetry);
 }
 
+/* Slicing-by-8 tables: t[k][b] advances byte b through k further zero bytes. */
+struct Crc32cTables {
+    uint32_t t[8][256];
+
+    constexpr Crc32cTables() noexcept : t{} {
+        for (uint32_t i = 0; i < 256u; ++i) {
+            uint32_t c = i;
+            for (int b = 0; b < 8; ++b) {
+                c = (c >> 1) ^ ((c & 1u) != 0u ? 0x82F63B78u : 0u);
+            }
+            t[0][i] = c;
+        }
+        for (size_t k = 1; k < 8u; ++k) {
+            for (size_t i = 0; i < 256u; ++i) {
+                t[k][i] = (t[k - 1u][i] >> 8) ^ t[0][t[k - 1u][i] & 0xFFu];
+            }
+        }
+    }
+};
+
+constexpr Crc32cTables kCrc{};
+
+inline uint32_t read_le32(const uint8_t* p) noexcept {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+uint32_t crc32c_table(uint32_t crc, const uint8_t* data, size_t len) noexcept {
+    for (; len >= 8u; data += 8, len -= 8u) {
+        const uint32_t lo = crc ^ read_le32(data);
+        const uint32_t hi = read_le32(data + 4);
+        crc = kCrc.t[7][lo & 0xFFu] ^ kCrc.t[6][(lo >> 8) & 0xFFu] ^
+              kCrc.t[5][(lo >> 16) & 0xFFu] ^ kCrc.t[4][lo >> 24] ^
+              kCrc.t[3][hi & 0xFFu] ^ kCrc.t[2][(hi >> 8) & 0xFFu] ^
+              kCrc.t[1][(hi >> 16) & 0xFFu] ^ kCrc.t[0][hi >> 24];
+    }
+    for (; len > 0u; ++data, --len) {
+        crc = (crc >> 8) ^ kCrc.t[0][(crc ^ *data) & 0xFFu];
+    }
+    return crc;
+}
+
+#if defined(SC_CRC32C_SSE42)
+__attribute__((target("sse4.2"))) uint32_t crc32c_sse42(uint32_t crc,
+                                                         const uint8_t* data,
+                                                         size_t len) noexcept {
+    uint64_t c = crc;
+    for (; len >= 8u; data += 8, len -= 8u) {
+        uint64_t word = 0;
+        std::memcpy(&word, data, sizeof(word));
+        c = _mm_crc32_u64(c, word);
+    }
+    crc = static_cast<uint32_t>(c);
+    for (; len > 0u; ++data, --len) {
+        crc = _mm_crc32_u8(crc, *data);
+    }
+    return crc;
+}
+#endif
+
 constexpr size_t kClientHelloPayloadBytes = 16u;
 constexpr size_t kControlRatePayloadBytes = 4u;
 constexpr size_t kControlSeekPayloadBytes = 8u;
@@ -46,15 +111,17 @@ uint32_t crc32c_update(uint32_t crc, const uint8_t* data, size_t len) noexcept {
     if (data == nullptr || len == 0) {
         return crc;
     }
-    constexpr uint32_t kPoly = 0x82F63B78u;
-    for (size_t i = 0; i < len; ++i) {
-        crc ^= static_cast<uint32_t>(data[i]);
-        for (int b = 0; b < 8; ++b) {
-            const uint32_t mask = static_cast<uint32_t>(-static_cast<int32_t>(crc & 1u));
-            crc = (crc >> 1) ^ (kPoly & mask);
-        }
+#if defined(SC_CRC32C_SSE42)
+    static const bool has_sse42 = __builtin_cpu_supports("sse4.2") != 0;
+    if (has_sse42) {
+        return crc32c_sse42(crc, data, len);
     }
-    return crc;
+#endif
+    return crc32c_table(crc, data, len);
+}
+
+uint32_t crc32c_update_portable(uint32_t crc, const uint8_t* data, size_t len) noexcept {
+    return (data == nullptr || len == 0) ? crc : crc32c_table(crc, data, len);
 }
 
 uint32_t crc32c(const uint8_t* data, size_t len) noexcept {

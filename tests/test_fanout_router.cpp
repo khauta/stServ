@@ -138,6 +138,98 @@ void test_stalled_client_isolation_and_shedding() {
     }
 }
 
+/* What a slow client receives must decode: every P/B follows its keyframe with no
+ * missing P in between. */
+void test_shedding_never_breaks_a_gop() {
+    GopArenaConfig acfg;
+    acfg.ram_budget_bytes = 512u * 1024u;
+    GopRingArena arena;
+    assert(arena.init(acfg) == ErrorCode::Ok);
+    FanoutRouter router;
+    assert(router.init(1u, 8u, 6u) == ErrorCode::Ok);
+    uint32_t cid = 0;
+    assert(router.subscribe(kTrackVideo, 0, nullptr, &cid) == ErrorCode::Ok);
+
+    const uint8_t payload[64]{};
+    uint64_t expected_next = 0;
+    bool gop_ok = false;
+    size_t received = 0;
+    for (uint64_t f = 0; f < 600u; ++f) {
+        const bool key = (f % 10u) == 0u;
+        ChunkDesc d{ static_cast<int64_t>(f * 1000u), 0, 1000u, kTrackVideo,
+                     key ? FrameType::VideoI : FrameType::VideoP,
+                     key ? kChunkFlagKeyframe : kChunkFlagPFrame };
+        ChunkRef ref;
+        assert(arena.append_chunk(d, payload, sizeof(payload), &ref) == ErrorCode::Ok);
+        (void)router.publish(ref);
+        ref.reset();
+        // Reads at an uneven pace that averages slower than the producer.
+        for (uint64_t n = 0; n < ((f / 7u) % 3u); ++n) {
+            ChunkRef rx;
+            if (router.try_pop_next(cid, &rx) != ErrorCode::Ok) {
+                break;
+            }
+            ++received;
+            if (rx.frame_type() == FrameType::VideoI) {
+                gop_ok = true;
+            } else {
+                assert(gop_ok && rx.chunk_index() == expected_next);
+            }
+            expected_next = rx.chunk_index() + 1u;
+        }
+    }
+    RouterClientStats cs;
+    assert(router.get_client_stats(cid, &cs) == ErrorCode::Ok);
+    assert(cs.dropped_p_frames > 0u && received > 100u);
+}
+
+void test_release_gops_unpins_arena() {
+    GopArenaConfig acfg;
+    acfg.ram_budget_bytes = 64u * 1024u;
+    GopRingArena arena;
+    assert(arena.init(acfg) == ErrorCode::Ok);
+    FanoutRouter router;
+    assert(router.init(2u, 256u, 256u) == ErrorCode::Ok);
+    uint32_t stalled = 0;
+    assert(router.subscribe(kTrackAll, 0, nullptr, &stalled) == ErrorCode::Ok);
+
+    std::vector<uint8_t> buf(4096u);
+    ErrorCode rc = ErrorCode::Ok;
+    ChunkDesc d{ 0, 0, 1000u, kTrackVideo, FrameType::VideoI, kChunkFlagKeyframe };
+    for (int i = 0; i < 100 && rc == ErrorCode::Ok; ++i) {
+        ChunkRef ref;
+        rc = arena.append_chunk(d, buf.data(), buf.size(), &ref);
+        (void)router.publish(ref);
+    }
+    assert(rc == ErrorCode::ArenaPinned);
+    assert(router.release_gops_through(arena.oldest_gop_id()) == 1u);
+    assert(arena.append_chunk(d, buf.data(), buf.size(), nullptr) == ErrorCode::Ok);
+}
+
+/* A chunk already queued from history must not be delivered twice. */
+void test_seeded_chunk_is_not_duplicated() {
+    GopArenaConfig acfg;
+    acfg.ram_budget_bytes = 64u * 1024u;
+    GopRingArena arena;
+    assert(arena.init(acfg) == ErrorCode::Ok);
+    FanoutRouter router;
+    assert(router.init(2u, 16u, 16u) == ErrorCode::Ok);
+    const uint8_t payload[64]{};
+    ChunkDesc d{ 0, 0, 1000000u, kTrackVideo, FrameType::VideoI, kChunkFlagKeyframe };
+    ChunkRef ref;
+    assert(arena.append_chunk(d, payload, sizeof(payload), &ref) == ErrorCode::Ok);
+    uint32_t cid = 0; // Subscribes between append and publish.
+    assert(router.subscribe(kTrackAll, -1000000, &arena, &cid) == ErrorCode::Ok);
+    (void)router.publish(ref);
+    ChunkRef rx;
+    assert(router.try_pop_next(cid, &rx) == ErrorCode::Ok);
+    assert(router.try_pop_next(cid, &rx) == ErrorCode::WouldBlock);
+    d.pts_us = 1000000;
+    assert(arena.append_chunk(d, payload, sizeof(payload), &ref) == ErrorCode::Ok);
+    (void)router.publish(ref);
+    assert(router.try_pop_next(cid, &rx) == ErrorCode::Ok);
+}
+
 void test_history_rewind_and_mt_28_clients() {
     GopArenaConfig acfg;
     acfg.ram_budget_bytes = 2u * 1024u * 1024u;
@@ -229,6 +321,9 @@ void test_history_rewind_and_mt_28_clients() {
 int main() {
     test_audio_priority_and_track_filtering();
     test_stalled_client_isolation_and_shedding();
+    test_shedding_never_breaks_a_gop();
+    test_release_gops_unpins_arena();
+    test_seeded_chunk_is_not_duplicated();
     test_history_rewind_and_mt_28_clients();
     std::printf("PASS: test_fanout_router\n");
     return 0;

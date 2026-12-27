@@ -466,38 +466,6 @@ pub fn render_hls_media_playlist(
     s
 }
 
-/// Extract an RFC 6381 video codec string (e.g. `avc1.42c00c`) from a raw `stsd` body.
-pub fn extract_video_codec_rfc6381(stsd_body: &[u8]) -> String {
-    if stsd_body.len() >= 16 {
-        if let Ok(entries) = iter_boxes(&stsd_body[8..], 0) {
-            for entry in entries {
-                if (&entry.kind == b"avc1" || &entry.kind == b"avc3") && entry.body.len() >= 78 {
-                    if let Ok(children) = iter_boxes(&entry.body[78..], 0) {
-                        if let Some(avcc) = find_child(&children, b"avcC") {
-                            if avcc.body.len() >= 4 {
-                                return format!(
-                                    "avc1.{:02x}{:02x}{:02x}",
-                                    avcc.body[1], avcc.body[2], avcc.body[3]
-                                );
-                            }
-                        }
-                    }
-                    return "avc1.42e01e".to_string();
-                }
-                if &entry.kind == b"hvc1" || &entry.kind == b"hev1" {
-                    return "hvc1.1.6.L93.B0".to_string();
-                }
-            }
-        }
-    }
-    "avc1.42e01e".to_string()
-}
-
-/// Extract an RFC 6381 audio codec string (e.g. `mp4a.40.2`) from a raw `stsd` body.
-pub fn extract_audio_codec_rfc6381(_stsd_body: &[u8]) -> String {
-    "mp4a.40.2".to_string()
-}
-
 #[derive(Debug, Clone)]
 pub struct MasterPlaylistSpec {
     pub bandwidth_bps: u64,
@@ -512,47 +480,34 @@ pub struct MasterPlaylistSpec {
 /// Render an HLS v7 multivariant master playlist binding independent CMAF video
 /// and audio media playlists onto a single synchronized timeline.
 pub fn render_hls_master_playlist(spec: &MasterPlaylistSpec) -> String {
-    let mut s = String::new();
-    s.push_str("#EXTM3U\n");
-    s.push_str("#EXT-X-VERSION:7\n");
-    s.push_str("#EXT-X-INDEPENDENT-SEGMENTS\n");
-    let bw = spec.bandwidth_bps.max(64_000);
-
-    match (&spec.video_uri, &spec.audio_uri) {
-        (Some(v_uri), Some(a_uri)) => {
-            let v_codec = spec.video_codec.as_deref().unwrap_or("avc1.42e01e");
-            let a_codec = spec.audio_codec.as_deref().unwrap_or("mp4a.40.2");
-            s.push_str(&format!(
-                "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"Audio\",DEFAULT=YES,AUTOSELECT=YES,URI=\"{a_uri}\"\n"
-            ));
-            let res = if spec.width > 0 && spec.height > 0 {
-                format!(",RESOLUTION={}x{}", spec.width, spec.height)
-            } else {
-                String::new()
-            };
-            s.push_str(&format!(
-                "#EXT-X-STREAM-INF:BANDWIDTH={bw}{res},CODECS=\"{v_codec},{a_codec}\",AUDIO=\"audio\"\n{v_uri}\n"
-            ));
-        }
-        (Some(v_uri), None) => {
-            let v_codec = spec.video_codec.as_deref().unwrap_or("avc1.42e01e");
-            let res = if spec.width > 0 && spec.height > 0 {
-                format!(",RESOLUTION={}x{}", spec.width, spec.height)
-            } else {
-                String::new()
-            };
-            s.push_str(&format!(
-                "#EXT-X-STREAM-INF:BANDWIDTH={bw}{res},CODECS=\"{v_codec}\"\n{v_uri}\n"
-            ));
-        }
-        (None, Some(a_uri)) => {
-            let a_codec = spec.audio_codec.as_deref().unwrap_or("mp4a.40.2");
-            s.push_str(&format!(
-                "#EXT-X-STREAM-INF:BANDWIDTH={bw},CODECS=\"{a_codec}\"\n{a_uri}\n"
-            ));
-        }
-        (None, None) => {}
+    let mut s = String::from("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n");
+    let Some(main_uri) = spec.video_uri.as_ref().or(spec.audio_uri.as_ref()) else {
+        return s;
+    };
+    let mut attrs = format!("BANDWIDTH={}", spec.bandwidth_bps.max(1));
+    if spec.video_uri.is_some() && spec.width > 0 && spec.height > 0 {
+        attrs.push_str(&format!(",RESOLUTION={}x{}", spec.width, spec.height));
     }
+    // A wrong or partial CODECS makes players reject the stream or choose the wrong
+    // decoder; without the attribute they probe the media instead.
+    let codecs: Option<Vec<&str>> = [
+        (&spec.video_uri, &spec.video_codec),
+        (&spec.audio_uri, &spec.audio_codec),
+    ]
+    .into_iter()
+    .filter(|(uri, _)| uri.is_some())
+    .map(|(_, codec)| codec.as_deref())
+    .collect();
+    if let Some(codecs) = codecs {
+        attrs.push_str(&format!(",CODECS=\"{}\"", codecs.join(",")));
+    }
+    if let (Some(_), Some(audio)) = (&spec.video_uri, &spec.audio_uri) {
+        attrs.push_str(",AUDIO=\"audio\"");
+        s.push_str(&format!(
+            "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"Audio\",DEFAULT=YES,AUTOSELECT=YES,URI=\"{audio}\"\n"
+        ));
+    }
+    s.push_str(&format!("#EXT-X-STREAM-INF:{attrs}\n{main_uri}\n"));
     s
 }
 
@@ -1046,16 +1001,7 @@ mod tests {
     }
 
     #[test]
-    fn hls_master_playlist_and_avcc_codec_extraction() {
-        let avcc = make_box(b"avcC", &[1, 0x64, 0x00, 0x1f, 0xff]).unwrap();
-        let mut avc1_body = vec![0u8; 78];
-        avc1_body.extend_from_slice(&avcc);
-        let avc1 = make_box(b"avc1", &avc1_body).unwrap();
-        let mut stsd = vec![0, 0, 0, 0, 0, 0, 0, 1];
-        stsd.extend_from_slice(&avc1);
-        assert_eq!(extract_video_codec_rfc6381(&stsd), "avc1.64001f");
-        assert_eq!(extract_video_codec_rfc6381(&[1, 2, 3]), "avc1.42e01e");
-
+    fn hls_master_playlist_format() {
         let av = render_hls_master_playlist(&MasterPlaylistSpec {
             bandwidth_bps: 1_500_000,
             width: 1280,
@@ -1083,6 +1029,17 @@ mod tests {
         assert!(!audio_only.contains("#EXT-X-MEDIA:TYPE=AUDIO"));
         assert!(audio_only.contains("CODECS=\"mp4a.40.2\""));
         assert!(audio_only.contains("\nplaylist.m3u8?track=audio\n"));
+
+        let unknown = render_hls_master_playlist(&MasterPlaylistSpec {
+            bandwidth_bps: 1,
+            width: 0,
+            height: 0,
+            video_uri: Some("v".into()),
+            video_codec: None,
+            audio_uri: Some("a".into()),
+            audio_codec: Some("mp4a.40.2".into()),
+        });
+        assert!(!unknown.contains("CODECS"), "never advertise half of the codecs");
     }
 
     #[test]

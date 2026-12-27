@@ -7,22 +7,37 @@
 //! GOP Ring Arena on demand.
 
 use crate::mp4::{self, GopIndexEntry, Mp4MediaIndex, MAX_MOOV_BYTES};
+use crate::source_policy::SourcePolicy;
 use anyhow::{bail, Context, Result};
 use bytes::Bytes;
 use http::{header, Method, Request, StatusCode, Uri};
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Empty, Limited};
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use streamcore::{ChunkDesc, Engine, TrackMask};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+use streamcore::{ChunkDesc, Engine, ScError, TrackMask};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::net::TcpStream;
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, Semaphore};
 
 const HEADER_PREFETCH_BYTES: u64 = 16 * 1024;
 const RANGE_COALESCE_GAP_BYTES: u64 = 64 * 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const IDLE_CONNECTION_TTL: Duration = Duration::from_secs(20);
+const MAX_IDLE_PER_ORIGIN: usize = 4;
+/// Largest single read, and the most one GOP may pull into memory in total.
+const MAX_RANGE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_TOP_LEVEL_BOXES: usize = 4096;
+/// An index costs about 72 bytes per sample, and a tiny file can declare millions,
+/// so the cache is bounded by samples as well as entries.
+const MAX_CACHED_SAMPLES: usize = 4_000_000;
+const MAX_CACHED_ASSETS: usize = 1024;
+/// Remote files can be replaced under the same URL; local uploads never are.
+const REMOTE_INDEX_TTL: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OriginFetchStats {
@@ -40,6 +55,9 @@ pub struct MintResult {
     pub end_pts_us: i64,
     pub minted_audio_chunks: usize,
     pub minted_video_chunks: usize,
+    /// Chunks skipped because the channel's cache had no room for them.
+    #[serde(default)]
+    pub dropped_chunks: usize,
     pub moov_cache_hit: bool,
     pub range_requests_delta: u64,
     pub bytes_fetched_delta: u64,
@@ -49,17 +67,37 @@ pub struct MintResult {
 struct CachedAsset {
     total_size: u64,
     index: Arc<Mp4MediaIndex>,
+    loaded_at: Instant,
+    last_used: AtomicU64,
 }
 
-/// Abstract byte-range reader for HTTP/1.1 Range origins and local files.
+impl CachedAsset {
+    fn samples(&self) -> usize {
+        [&self.index.video, &self.index.audio]
+            .into_iter()
+            .flatten()
+            .map(|t| t.samples.len())
+            .sum()
+    }
+}
+
+type HttpSender = hyper::client::conn::http1::SendRequest<Empty<Bytes>>;
+
+/// Byte-range reader for HTTP/1.1 Range origins and local files.
 struct RangeReader {
+    policy: SourcePolicy,
+    /// Idle keep-alive connections by authority, so a mint does not pay for a new
+    /// TCP handshake on every range.
+    idle: Mutex<HashMap<String, Vec<(Instant, HttpSender)>>>,
     range_requests: AtomicU64,
     bytes_fetched: AtomicU64,
 }
 
 impl RangeReader {
-    fn new() -> Self {
+    fn new(policy: SourcePolicy) -> Self {
         Self {
+            policy,
+            idle: Mutex::default(),
             range_requests: AtomicU64::new(0),
             bytes_fetched: AtomicU64::new(0),
         }
@@ -67,43 +105,22 @@ impl RangeReader {
 
     async fn total_size(&self, url: &str) -> Result<u64> {
         if let Some(path) = url.strip_prefix("file://") {
-            let meta = tokio::fs::metadata(path)
-                .await
-                .with_context(|| format!("failed to stat local asset {path}"))?;
+            let path = self.policy.resolve_file(path).await?;
+            let meta = tokio::fs::metadata(&path).await.context("failed to stat local asset")?;
+            if !meta.is_file() {
+                bail!("local asset is not a regular file");
+            }
             return Ok(meta.len());
         }
-        let uri: Uri = url.parse().with_context(|| format!("invalid origin URL {url}"))?;
-        if uri.scheme_str() != Some("http") {
-            bail!("unsupported origin URL scheme in {url} (supported: http://, file://)");
+        let (head, _) = self.http(url, Method::HEAD, None).await?;
+        if !head.status.is_success() {
+            bail!("origin HEAD {url} returned HTTP {}", head.status);
         }
-        let (host, port, path_and_query) = parse_http_parts(&uri)?;
-        let stream = TcpStream::connect((host.as_str(), port))
-            .await
-            .with_context(|| format!("failed to connect to origin {host}:{port}"))?;
-        let io = TokioIo::new(stream);
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-
-        let req = Request::builder()
-            .method(Method::HEAD)
-            .uri(path_and_query)
-            .header(header::HOST, format!("{host}:{port}"))
-            .header(header::CONNECTION, "close")
-            .body(Empty::<Bytes>::new())?;
-
-        let resp = sender.send_request(req).await?;
-        if !resp.status().is_success() {
-            bail!("origin HEAD {url} returned HTTP {}", resp.status());
-        }
-        let len = resp
-            .headers()
+        head.headers
             .get(header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.parse::<u64>().ok())
-            .ok_or_else(|| anyhow::anyhow!("origin HEAD {url} missing Content-Length"))?;
-        Ok(len)
+            .ok_or_else(|| anyhow::anyhow!("origin HEAD {url} missing Content-Length"))
     }
 
     /// Fetch closed byte interval `[start, end_inclusive]`.
@@ -111,70 +128,140 @@ impl RangeReader {
         if end_inclusive < start {
             bail!("invalid byte range {start}-{end_inclusive}");
         }
-        let expected_len = (end_inclusive - start) + 1;
+        let expected_len = (end_inclusive - start).saturating_add(1);
+        if expected_len > MAX_RANGE_BYTES {
+            bail!("byte range of {expected_len} bytes exceeds the {MAX_RANGE_BYTES} byte limit");
+        }
 
-        if let Some(path) = url.strip_prefix("file://") {
+        let data = if let Some(path) = url.strip_prefix("file://") {
+            let path = self.policy.resolve_file(path).await?;
             let mut f = tokio::fs::File::open(path).await?;
             f.seek(std::io::SeekFrom::Start(start)).await?;
             let mut buf = vec![0u8; expected_len as usize];
             f.read_exact(&mut buf).await?;
-            self.range_requests.fetch_add(1, Ordering::Relaxed);
-            self.bytes_fetched.fetch_add(expected_len, Ordering::Relaxed);
-            return Ok(Bytes::from(buf));
-        }
+            Bytes::from(buf)
+        } else {
+            let range = format!("bytes={start}-{end_inclusive}");
+            let (head, data) = self.http(url, Method::GET, Some((&range, expected_len))).await?;
+            if head.status != StatusCode::PARTIAL_CONTENT {
+                bail!(
+                    "origin GET {url} ({range}) returned HTTP {} (expected 206 Partial Content)",
+                    head.status
+                );
+            }
+            if data.len() as u64 != expected_len {
+                bail!("origin returned {} bytes for {range} (expected {expected_len})", data.len());
+            }
+            data
+        };
+        self.range_requests.fetch_add(1, Ordering::Relaxed);
+        self.bytes_fetched.fetch_add(expected_len, Ordering::Relaxed);
+        Ok(data)
+    }
 
-        let uri: Uri = url.parse().with_context(|| format!("invalid origin URL {url}"))?;
-        let (host, port, path_and_query) = parse_http_parts(&uri)?;
-        let stream = TcpStream::connect((host.as_str(), port))
+    async fn http(
+        &self,
+        url: &str,
+        method: Method,
+        range: Option<(&str, u64)>,
+    ) -> Result<(http::response::Parts, Bytes)> {
+        tokio::time::timeout(REQUEST_TIMEOUT, self.http_inner(url, method, range))
             .await
+            .map_err(|_| anyhow::anyhow!("origin did not answer within {REQUEST_TIMEOUT:?}"))?
+    }
+
+    async fn http_inner(
+        &self,
+        url: &str,
+        method: Method,
+        range: Option<(&str, u64)>,
+    ) -> Result<(http::response::Parts, Bytes)> {
+        let uri: Uri = url.parse().with_context(|| format!("invalid origin URL {url}"))?;
+        if uri.scheme_str() != Some("http") {
+            bail!("unsupported origin URL scheme in {url} (supported: http://, file://)");
+        }
+        let host = uri.host().context("origin URL has no host")?;
+        let port = uri.port_u16().unwrap_or(80);
+        let key = format!("{host}:{port}");
+        loop {
+            let reused = self.take_idle(&key);
+            let from_pool = reused.is_some();
+            let mut sender = match reused {
+                Some(s) => s,
+                None => self.connect(host, port).await?,
+            };
+            let mut req = Request::builder()
+                .method(method.clone())
+                .uri(uri.path_and_query().map_or("/", |p| p.as_str()))
+                .header(header::HOST, &key);
+            if let Some((r, _)) = range {
+                req = req.header(header::RANGE, r);
+            }
+            let resp = match sender.send_request(req.body(Empty::<Bytes>::new())?).await {
+                Ok(r) => r,
+                // The origin may close an idle connection at any time; use a fresh one.
+                Err(_) if from_pool => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let (head, body) = resp.into_parts();
+            // Error pages and ignored Range headers are not worth downloading.
+            let limit = match range {
+                Some((_, len)) if head.status == StatusCode::PARTIAL_CONTENT => len as usize,
+                _ if method == Method::HEAD => 0,
+                _ => return Ok((head, Bytes::new())),
+            };
+            let data = Limited::new(body, limit)
+                .collect()
+                .await
+                .map_err(|e| anyhow::anyhow!("origin response body failed: {e}"))?
+                .to_bytes();
+            if sender.ready().await.is_ok() {
+                self.put_idle(key, sender);
+            }
+            return Ok((head, data));
+        }
+    }
+
+    async fn connect(&self, host: &str, port: u16) -> Result<HttpSender> {
+        let addrs = self.policy.resolve_host(host, port).await?;
+        let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addrs[..]))
+            .await
+            .map_err(|_| anyhow::anyhow!("timed out connecting to origin {host}:{port}"))?
             .with_context(|| format!("failed to connect to origin {host}:{port}"))?;
-        let io = TokioIo::new(stream);
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
+        let _ = stream.set_nodelay(true);
+        let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
         tokio::spawn(async move {
             let _ = conn.await;
         });
-
-        let range_hdr = format!("bytes={start}-{end_inclusive}");
-        let req = Request::builder()
-            .method(Method::GET)
-            .uri(path_and_query)
-            .header(header::HOST, format!("{host}:{port}"))
-            .header(header::RANGE, range_hdr.as_str())
-            .header(header::CONNECTION, "close")
-            .body(Empty::<Bytes>::new())?;
-
-        let resp = sender.send_request(req).await?;
-        if resp.status() != StatusCode::PARTIAL_CONTENT {
-            bail!(
-                "origin GET {url} ({range_hdr}) returned HTTP {} (expected 206 Partial Content)",
-                resp.status()
-            );
-        }
-        let data = resp.into_body().collect().await?.to_bytes();
-        if data.len() as u64 != expected_len {
-            bail!(
-                "origin returned {} bytes for {range_hdr} (expected {expected_len})",
-                data.len()
-            );
-        }
-        self.range_requests.fetch_add(1, Ordering::Relaxed);
-        self.bytes_fetched.fetch_add(data.len() as u64, Ordering::Relaxed);
-        Ok(data)
+        Ok(sender)
     }
-}
 
-fn parse_http_parts(uri: &Uri) -> Result<(String, u16, String)> {
-    let host = uri
-        .host()
-        .ok_or_else(|| anyhow::anyhow!("missing host in URI {uri}"))?
-        .to_string();
-    let port = uri.port_u16().unwrap_or(80);
-    let pq = uri
-        .path_and_query()
-        .map(|p| p.as_str())
-        .unwrap_or("/")
-        .to_string();
-    Ok((host, port, pq))
+    fn take_idle(&self, key: &str) -> Option<HttpSender> {
+        let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        let list = idle.get_mut(key)?;
+        while let Some((since, sender)) = list.pop() {
+            if since.elapsed() < IDLE_CONNECTION_TTL && sender.is_ready() {
+                return Some(sender);
+            }
+        }
+        idle.remove(key);
+        None
+    }
+
+    fn put_idle(&self, key: String, sender: HttpSender) {
+        if sender.is_closed() {
+            return;
+        }
+        let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        idle.retain(|_, list| {
+            list.retain(|(since, s)| since.elapsed() < IDLE_CONNECTION_TTL && !s.is_closed());
+            !list.is_empty()
+        });
+        let list = idle.entry(key).or_default();
+        if list.len() < MAX_IDLE_PER_ORIGIN {
+            list.push((Instant::now(), sender));
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -206,6 +293,11 @@ fn coalesce_spans(mut spans: Vec<Span>, gap_threshold: u64) -> Vec<Span> {
 pub struct JitChunkMinter {
     reader: RangeReader,
     cache: RwLock<HashMap<String, CachedAsset>>,
+    clock: AtomicU64,
+    /// Bound concurrent index builds, which can each need hundreds of MiB. Local and
+    /// remote are separate so slow origins cannot delay playback of uploads.
+    local_indexers: Semaphore,
+    remote_indexers: Semaphore,
     cache_hits: AtomicU64,
     minted_chunks: AtomicU64,
 }
@@ -217,10 +309,19 @@ impl Default for JitChunkMinter {
 }
 
 impl JitChunkMinter {
+    /// Unrestricted: only for URLs the caller itself trusts.
     pub fn new() -> Self {
+        Self::with_policy(SourcePolicy::Unrestricted)
+    }
+
+    /// Check every URL against `policy`. Required when URLs come from clients.
+    pub fn with_policy(policy: SourcePolicy) -> Self {
         Self {
-            reader: RangeReader::new(),
+            reader: RangeReader::new(policy),
             cache: RwLock::new(HashMap::new()),
+            clock: AtomicU64::new(0),
+            local_indexers: Semaphore::new(2),
+            remote_indexers: Semaphore::new(8),
             cache_hits: AtomicU64::new(0),
             minted_chunks: AtomicU64::new(0),
         }
@@ -235,21 +336,82 @@ impl JitChunkMinter {
         }
     }
 
+    /// Reject a URL this minter would refuse to open, before it is scheduled.
+    pub async fn check_url(&self, url: &str) -> Result<()> {
+        if let Some(path) = url.strip_prefix("file://") {
+            return self.reader.policy.resolve_file(path).await.map(drop);
+        }
+        let uri: Uri = url.parse().with_context(|| format!("invalid origin URL {url}"))?;
+        if uri.scheme_str() != Some("http") || uri.host().is_none() {
+            bail!("unsupported origin URL {url} (supported: http://, file://)");
+        }
+        Ok(())
+    }
+
     /// Pre-populate cached index (e.g., from UploadPipeline after indexing).
     pub async fn insert_cached_index(&self, url: String, total_size: u64, index: Arc<Mp4MediaIndex>) {
-        self.cache
-            .write()
-            .await
-            .insert(url, CachedAsset { total_size, index });
+        let entry = CachedAsset {
+            total_size,
+            index,
+            loaded_at: Instant::now(),
+            last_used: AtomicU64::new(self.clock.fetch_add(1, Ordering::Relaxed)),
+        };
+        let mut cache = self.cache.write().await;
+        cache.remove(&url);
+        let mut samples = entry.samples() + cache.values().map(CachedAsset::samples).sum::<usize>();
+        while !cache.is_empty() && (samples > MAX_CACHED_SAMPLES || cache.len() >= MAX_CACHED_ASSETS) {
+            let oldest = cache
+                .iter()
+                .min_by_key(|(_, a)| a.last_used.load(Ordering::Relaxed))
+                .map(|(k, _)| k.clone());
+            if let Some(gone) = oldest.and_then(|k| cache.remove(&k)) {
+                samples -= gone.samples();
+            }
+        }
+        cache.insert(url, entry);
+    }
+
+    pub async fn forget(&self, url: &str) {
+        self.cache.write().await.remove(url);
+    }
+
+    async fn cached(&self, url: &str) -> Option<(u64, Arc<Mp4MediaIndex>, bool)> {
+        let cache = self.cache.read().await;
+        let hit = cache.get(url)?;
+        if !url.starts_with("file://") && hit.loaded_at.elapsed() > REMOTE_INDEX_TTL {
+            return None;
+        }
+        hit.last_used
+            .store(self.clock.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
+        self.cache_hits.fetch_add(1, Ordering::Relaxed);
+        Some((hit.total_size, Arc::clone(&hit.index), true))
     }
 
     /// Probe remote asset and parse `moov` using minimal aligned HTTP Range reads.
     pub async fn index_remote_asset(&self, url: &str) -> Result<(u64, Arc<Mp4MediaIndex>, bool)> {
-        if let Some(hit) = self.cache.read().await.get(url) {
-            self.cache_hits.fetch_add(1, Ordering::Relaxed);
-            return Ok((hit.total_size, Arc::clone(&hit.index), true));
+        if let Some(hit) = self.cached(url).await {
+            return Ok(hit);
         }
+        let slots = if url.starts_with("file://") {
+            &self.local_indexers
+        } else {
+            &self.remote_indexers
+        };
+        let _slot = slots.acquire().await?;
+        // Someone else may have indexed it while this call was queued.
+        if let Some(hit) = self.cached(url).await {
+            return Ok(hit);
+        }
+        let (total_size, moov) = self.fetch_moov(url).await?;
+        // Expanding sample tables is CPU work that would stall other connections.
+        let index = tokio::task::spawn_blocking(move || mp4::parse_moov_body(&moov)).await??;
+        let index = Arc::new(index);
+        self.insert_cached_index(url.to_string(), total_size, Arc::clone(&index))
+            .await;
+        Ok((total_size, index, false))
+    }
 
+    async fn fetch_moov(&self, url: &str) -> Result<(u64, Bytes)> {
         let total_size = self.reader.total_size(url).await?;
         if total_size < 16 {
             bail!("remote asset {url} too small ({total_size} bytes)");
@@ -259,7 +421,10 @@ impl JitChunkMinter {
         let mut prefetch_base = 0u64;
         let mut prefetch = Bytes::new();
 
-        while offset < total_size {
+        for _ in 0..MAX_TOP_LEVEL_BOXES {
+            if offset >= total_size {
+                break;
+            }
             let rem = total_size - offset;
             if rem < 8 {
                 bail!("truncated top-level box at offset {offset} in {url}");
@@ -270,7 +435,7 @@ impl JitChunkMinter {
             let in_window = offset >= prefetch_base
                 && (offset - prefetch_base) + need <= prefetch.len() as u64;
             if !in_window {
-                let end = (offset + HEADER_PREFETCH_BYTES - 1).min(total_size - 1);
+                let end = offset.saturating_add(HEADER_PREFETCH_BYTES - 1).min(total_size - 1);
                 prefetch = self.reader.fetch_range(url, offset, end).await?;
                 prefetch_base = offset;
             }
@@ -281,28 +446,22 @@ impl JitChunkMinter {
             if &hdr.box_type == b"moov" {
                 let body_start = offset + hdr.header_len;
                 let body_len = hdr.total_size - hdr.header_len;
+                if body_len == 0 {
+                    bail!("empty moov box in {url}");
+                }
                 if body_len > MAX_MOOV_BYTES {
                     bail!("remote moov box exceeds cap: {body_len}");
                 }
                 let body_end = body_start + body_len - 1;
-                let moov_bytes = if body_start >= prefetch_base
-                    && body_end < prefetch_base + prefetch.len() as u64
-                {
+                let in_prefetch = body_start >= prefetch_base
+                    && body_end < prefetch_base + prefetch.len() as u64;
+                let moov = if in_prefetch {
                     let rs = (body_start - prefetch_base) as usize;
-                    let re = rs + body_len as usize;
-                    prefetch.slice(rs..re)
+                    prefetch.slice(rs..rs + body_len as usize)
                 } else {
                     self.reader.fetch_range(url, body_start, body_end).await?
                 };
-                let index = Arc::new(mp4::parse_moov_body(&moov_bytes)?);
-                self.cache.write().await.insert(
-                    url.to_string(),
-                    CachedAsset {
-                        total_size,
-                        index: Arc::clone(&index),
-                    },
-                );
-                return Ok((total_size, index, false));
+                return Ok((total_size, moov));
             }
 
             offset = offset
@@ -353,7 +512,7 @@ impl JitChunkMinter {
                     if s.size > 0 {
                         raw_spans.push(Span {
                             start: s.file_offset,
-                            end_excl: s.file_offset + u64::from(s.size),
+                            end_excl: s.file_offset.saturating_add(u64::from(s.size)),
                         });
                     }
                 }
@@ -365,7 +524,7 @@ impl JitChunkMinter {
                     if s.size > 0 {
                         raw_spans.push(Span {
                             start: s.file_offset,
-                            end_excl: s.file_offset + u64::from(s.size),
+                            end_excl: s.file_offset.saturating_add(u64::from(s.size)),
                         });
                     }
                 }
@@ -373,6 +532,10 @@ impl JitChunkMinter {
         }
 
         let merged = coalesce_spans(raw_spans, RANGE_COALESCE_GAP_BYTES);
+        let total: u64 = merged.iter().map(|s| s.end_excl - s.start).sum();
+        if total > MAX_RANGE_BYTES {
+            bail!("GOP needs {total} bytes, more than the {MAX_RANGE_BYTES} byte limit");
+        }
         let mut fetched_windows: Vec<(u64, Bytes)> = Vec::with_capacity(merged.len());
         for span in merged {
             if span.end_excl > total_size {
@@ -386,13 +549,17 @@ impl JitChunkMinter {
         }
 
         let slice_sample = |off: u64, size: u32| -> Result<&[u8]> {
-            let end = off + u64::from(size);
-            for (win_start, buf) in &fetched_windows {
-                let win_end = win_start + buf.len() as u64;
-                if off >= *win_start && end <= win_end {
-                    let s = (off - win_start) as usize;
-                    return Ok(&buf[s..s + size as usize]);
+            // Windows are sorted and disjoint: only the last one starting at or before
+            // `off` can hold the sample.
+            let at = fetched_windows.partition_point(|(start, _)| *start <= off);
+            if let Some((start, buf)) = at.checked_sub(1).map(|i| &fetched_windows[i]) {
+                let rel = (off - start) as usize;
+                if let Some(data) = buf.get(rel..rel.saturating_add(size as usize)) {
+                    return Ok(data);
                 }
+            }
+            if size == 0 {
+                return Ok(&[]);
             }
             bail!("missing fetched range for sample offset={off}, size={size}")
         };
@@ -429,6 +596,17 @@ impl JitChunkMinter {
             (*dts, sync_prio, *kind_order)
         });
 
+        // A full or pinned arena costs this one chunk; failing would repeat the whole
+        // GOP on the next step and stall a linear channel.
+        let mut dropped = 0usize;
+        let mut publish = |desc, bytes: &[u8]| match engine.publish_chunk(desc, bytes) {
+            Ok(_) => Ok(1),
+            Err(ScError::ArenaPinned | ScError::ArenaFull) => {
+                dropped += 1;
+                Ok(0)
+            }
+            Err(e) => Err(e),
+        };
         let mut minted_audio = 0usize;
         let mut minted_video = 0usize;
         for (_, _, item) in ordered {
@@ -442,16 +620,14 @@ impl JitChunkMinter {
                         ChunkDesc::video_p(pts, s.duration_us)
                     };
                     desc.dts_us = s.dts_us.saturating_add(pts_rebase_offset_us);
-                    engine.publish_chunk(desc, bytes)?;
-                    minted_video += 1;
+                    minted_video += publish(desc, bytes)?;
                 }
                 PendingSample::Audio(s) => {
                     let bytes = slice_sample(s.file_offset, s.size)?;
                     let pts = s.pts_us.saturating_add(pts_rebase_offset_us);
                     let mut desc = ChunkDesc::audio(pts, s.duration_us);
                     desc.dts_us = s.dts_us.saturating_add(pts_rebase_offset_us);
-                    engine.publish_chunk(desc, bytes)?;
-                    minted_audio += 1;
+                    minted_audio += publish(desc, bytes)?;
                 }
             }
         }
@@ -466,6 +642,7 @@ impl JitChunkMinter {
             end_pts_us: gop.end_pts_us.saturating_add(pts_rebase_offset_us),
             minted_audio_chunks: minted_audio,
             minted_video_chunks: minted_video,
+            dropped_chunks: dropped,
             moov_cache_hit: cache_hit,
             range_requests_delta: self.reader.range_requests.load(Ordering::Relaxed) - req_before,
             bytes_fetched_delta: self.reader.bytes_fetched.load(Ordering::Relaxed) - bytes_before,
